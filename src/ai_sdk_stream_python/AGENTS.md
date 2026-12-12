@@ -83,7 +83,7 @@ When `StreamContext(collect=True)` or `on_finish` callback provided:
 | `sources: list[SourceRecord]` | `write_source` |
 | `files: list[FileRecord]` | `write_file` |
 | `data_parts: list[DataPartRecord]` | `write_data` (non-transient only) |
-| `answer_tokens / reasoning_tokens` | Incremented by count_func per delta |
+| `answer_tokens / reasoning_tokens` | Character counts update per delta. Custom counters run on collected fields at stream termination unless set by set_usage. |
 | `finish_reason` | Set by `finish()` |
 | `finished_at / duration_ms` | Set by `finish()` |
 

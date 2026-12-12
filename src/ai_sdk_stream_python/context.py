@@ -117,6 +117,12 @@ class StreamContext(Generic[_InfoT]):
     start of a request, use ``ctx.run()`` to schedule the background work,
     and pass ``ctx.stream()`` to ``StreamingResponse``.
 
+    With collection enabled, the default character counts update on each
+    write. A custom ``count_func`` runs once per non-empty collected field at
+    stream termination, before ``on_finish``, so chunk boundaries cannot change the
+    result. Explicit ``set_usage()`` counts take precedence. A failed counter
+    leaves that field at zero without interrupting the stream.
+
     Attributes
     ----------
     store : StateStore
@@ -178,9 +184,9 @@ class StreamContext(Generic[_InfoT]):
             if (collect or on_finish is not None)
             else None
         )
-        self._count: Callable[[str], int] = (
-            count_func if count_func is not None else len
-        )
+        self._count = count_func
+        self._answer_usage_set = False
+        self._reasoning_usage_set = False
 
     # ── Properties ────────────────────────────────────────────────────────────
 
@@ -340,7 +346,8 @@ class StreamContext(Generic[_InfoT]):
 
         if self._should_collect(collect) and self._record is not None and store_delta:
             self._record.text += store_delta
-            self._record.answer_tokens += self._count(store_delta)
+            if self._count is None:
+                self._record.answer_tokens += len(store_delta)
 
     async def write_reasoning(self, delta: str, *, collect: bool | None = None) -> None:
         """
@@ -373,7 +380,8 @@ class StreamContext(Generic[_InfoT]):
 
         if self._should_collect(collect) and self._record is not None and store_delta:
             self._record.reasoning += store_delta
-            self._record.reasoning_tokens += self._count(store_delta)
+            if self._count is None:
+                self._record.reasoning_tokens += len(store_delta)
 
     async def new_step(self) -> None:
         """
@@ -616,8 +624,10 @@ class StreamContext(Generic[_InfoT]):
                 self._record.prompt_tokens = prompt_tokens
             if reasoning_tokens is not None:
                 self._record.reasoning_tokens = reasoning_tokens
+                self._reasoning_usage_set = True
             if answer_tokens is not None:
                 self._record.answer_tokens = answer_tokens
+                self._answer_usage_set = True
 
     async def write(self, event: BaseEvent) -> None:
         """
@@ -628,6 +638,24 @@ class StreamContext(Generic[_InfoT]):
         """
         await self._ensure_started()
         self.write_event_to_stream(event)
+
+    def _mark_finished(self) -> None:
+        self._finished = True
+        record = self._record
+        if self._count is None or record is None:
+            return
+        # A tokenizer can merge across deltas. Count each complete field
+        # independently so a failure in one does not discard the other.
+        if record.text and not self._answer_usage_set:
+            try:
+                record.answer_tokens = self._count(record.text)
+            except Exception:
+                logger.error("count_func failed for answer text")
+        if record.reasoning and not self._reasoning_usage_set:
+            try:
+                record.reasoning_tokens = self._count(record.reasoning)
+            except Exception:
+                logger.error("count_func failed for reasoning")
 
     async def finish(
         self,
@@ -659,7 +687,7 @@ class StreamContext(Generic[_InfoT]):
             self._record = StreamRecord(message_id=self._message_id)
         await self._ensure_started()
         await self._ensure_step_closed()
-        self._finished = True
+        self._mark_finished()
         if self._record is not None:
             self._record.finish_reason = finish_reason
             self._record.finished_at = datetime.now(timezone.utc)
@@ -692,7 +720,7 @@ class StreamContext(Generic[_InfoT]):
         """
         if self._finished:
             return
-        self._finished = True
+        self._mark_finished()
         self._queue.put_nowait(AbortEvent(reason=reason))
         self._queue.put_nowait(None)
 
@@ -706,7 +734,7 @@ class StreamContext(Generic[_InfoT]):
         if self._finished:
             return
         await self._ensure_started()
-        self._finished = True
+        self._mark_finished()
         self._queue.put_nowait(ErrorEvent(errorText=error_text))
         self._queue.put_nowait(None)
 

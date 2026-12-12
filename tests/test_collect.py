@@ -580,6 +580,18 @@ class TestTokenCounting:
         assert ctx.record.answer_tokens == 0
         assert ctx.record.reasoning_tokens == 3
 
+    async def test_custom_counter_keeps_partial_output_on_abort_and_error(self):
+        for failed in (False, True):
+            ctx = StreamContext(collect=True, count_func=lambda s: len(s.split()))
+            await ctx.write_text("one t")
+            await ctx.write_text("wo")
+            if failed:
+                await ctx.error("failed")
+            else:
+                await ctx.abort()
+            assert ctx.record is not None
+            assert ctx.record.answer_tokens == 2
+
     async def test_total_output_tokens(self):
         async def work(ctx):
             await ctx.write_reasoning("abc")  # 3
