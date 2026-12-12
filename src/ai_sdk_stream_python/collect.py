@@ -78,9 +78,9 @@ class StreamRecord:
         Number of steps opened during the stream (including the first
         implicit step).
     reasoning_tokens:
-        Auto-counted tokens from ``write_reasoning`` deltas.
+        Tokens from collected reasoning. Custom counters run at stream termination.
     answer_tokens:
-        Auto-counted tokens from ``write_text`` deltas.
+        Tokens from collected text. Custom counters run at stream termination.
     prompt_tokens:
         Prompt/input tokens — only available if set via ``ctx.set_usage()``.
     created_at:

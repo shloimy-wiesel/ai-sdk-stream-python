@@ -538,6 +538,60 @@ class TestTokenCounting:
         assert ctx.record.answer_tokens == 3
         assert ctx.record.reasoning_tokens == 2
 
+    async def test_custom_count_func_is_independent_of_chunk_boundaries(self):
+        counts = []
+        for chunks in (["hello world"], ["hel", "lo wo", "rld"]):
+            ctx = StreamContext(
+                count_func=lambda s: (len(s) + 3) // 4,
+                on_finish=lambda record: counts.append(
+                    (record.answer_tokens, record.reasoning_tokens)
+                ),
+            )
+            for chunk in chunks:
+                await ctx.write_reasoning(chunk)
+            for chunk in chunks:
+                await ctx.write_text(chunk)
+            await ctx.finish()
+        assert counts == [(3, 3), (3, 3)]
+
+    async def test_count_func_failure_does_not_interrupt_stream(self, caplog):
+        def count(text: str) -> int:
+            if text == "reasoning":
+                raise ValueError("cannot tokenize")
+            return len(text)
+
+        ctx = StreamContext(collect=True, count_func=count)
+        await ctx.write_reasoning("reasoning")
+        await ctx.write_text("answer")
+        await ctx.finish()
+        assert ctx.record is not None
+        assert ctx.record.reasoning_tokens == 0
+        assert ctx.record.answer_tokens == 6
+        assert "count_func" in caplog.text
+        assert "[DONE]" in str([event async for event in ctx.stream()])
+
+    async def test_count_func_respects_explicit_zero_usage(self):
+        ctx = StreamContext(collect=True, count_func=len)
+        await ctx.write_text("answer")
+        await ctx.write_reasoning("why")
+        await ctx.set_usage(answer_tokens=0)
+        await ctx.finish()
+        assert ctx.record is not None
+        assert ctx.record.answer_tokens == 0
+        assert ctx.record.reasoning_tokens == 3
+
+    async def test_custom_counter_keeps_partial_output_on_abort_and_error(self):
+        for failed in (False, True):
+            ctx = StreamContext(collect=True, count_func=lambda s: len(s.split()))
+            await ctx.write_text("one t")
+            await ctx.write_text("wo")
+            if failed:
+                await ctx.error("failed")
+            else:
+                await ctx.abort()
+            assert ctx.record is not None
+            assert ctx.record.answer_tokens == 2
+
     async def test_total_output_tokens(self):
         async def work(ctx):
             await ctx.write_reasoning("abc")  # 3
