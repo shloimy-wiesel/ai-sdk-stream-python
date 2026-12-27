@@ -1,6 +1,21 @@
 # CHANGELOG
 
 
+## v1.1.0 (2026-12-27)
+
+### Features
+
+- **collect**: Record parts in the order the client shows them
+  ([#84](https://github.com/shloimy-wiesel/ai-sdk-stream-python/pull/84),
+  [`2060c00`](https://github.com/shloimy-wiesel/ai-sdk-stream-python/commit/2060c0066523b2529de58102d617f9e9604b78c1))
+
+`record.parts` keeps text, reasoning, tool calls and other parts in client order, and
+  `record.to_ui_parts()` returns them as AI SDK v6 message parts, encoded as the events are.
+  `to_dict()` is unchanged.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+
 ## v1.0.1 (2026-12-27)
 
 ### Bug Fixes
