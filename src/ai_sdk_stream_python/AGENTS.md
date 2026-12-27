@@ -11,7 +11,7 @@ Lifecycle state machine + typed event models that guarantee correct Vercel AI SD
 | `context.py` (729 LOC) | State machine + public API | `StreamContext`, `ToolCallHandle`, `OnFinishCallback` |
 | `events.py` (235 LOC) | 20 Pydantic event models + SSE encode | `BaseEvent`, `UIMessageStreamEvent`, all `*Event` classes |
 | `state.py` | Async dot-path key/value store | `StateStore` |
-| `collect.py` | Optional event recording for persistence | `StreamRecord`, `ToolCallRecord`, `SourceRecord`, `FileRecord`, `DataPartRecord` |
+| `collect.py` | Optional event recording for persistence | `StreamRecord`, `ToolCallRecord`, `SourceRecord`, `FileRecord`, `DataPartRecord`, `PartRecord` (`TextPartRecord`, `ReasoningPartRecord`, `StepStartRecord`) |
 | `types.py` (245 LOC) | Incoming request deserialization | `ChatRequest`, `UIMessage`, `MessagePart`, all `*UIPart` classes |
 | `testing.py` | Canned streams for trying a frontend without an LLM | `test_stream`, `test_stream_response`, `FakeToolCall` |
 | `contrib/openai.py` (433 LOC) | OpenAI adapter (duck-typed, no hard dep) | `consume_openai_stream`, `convert_to_openai_messages`, `ConsumeResult` |
@@ -88,9 +88,12 @@ When `StreamContext(collect=True)` or `on_finish` callback provided:
 | `sources: list[SourceRecord]` | `write_source` |
 | `files: list[FileRecord]` | `write_file` |
 | `data_parts: list[DataPartRecord]` | `write_data` (non-transient only) |
+| `parts: list[PartRecord]` | Everything above in client order, sharing the same objects. Text / reasoning take the position of their start event (`_OpenPart`); other kinds go through `_record_part`; `_ensure_step_open` adds steps. A new collected kind must be added here and in `_ui_part` |
 | `answer_tokens / reasoning_tokens` | Incremented by count_func per delta |
 | `finish_reason` | Set by `finish()` |
 | `finished_at / duration_ms` | Set by `finish()` |
+
+`to_ui_parts()` turns `parts` into AI SDK `UIMessage.parts`, encoded as the events are (`_wire_json`).
 
 Per-call `collect=False` streams event but skips recording. Per-call `collect=True` on non-collecting context **raises**.
 

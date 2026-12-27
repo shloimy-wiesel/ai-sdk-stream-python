@@ -105,6 +105,13 @@ PartRecord = (
 )
 
 
+def _wire_json(value: Any, *, exclude_none: bool = False) -> Any:
+    """``value`` as the event models encode it, so saved parts equal streamed ones."""
+    return to_jsonable_python(
+        value, by_alias=False, exclude_none=exclude_none, inf_nan_mode="null"
+    )
+
+
 def _ui_part(part: PartRecord) -> dict[str, Any]:
     if isinstance(part, StepStartRecord):
         return {"type": "step-start"}
@@ -118,16 +125,19 @@ def _ui_part(part: PartRecord) -> dict[str, Any]:
         source = {"type": "source-url", "sourceId": part.source_id, "url": part.url}
         return source if part.title is None else {**source, "title": part.title}
     if isinstance(part, DataPartRecord):
-        data = {"type": f"data-{part.name}", "data": part.data}
+        data = {
+            "type": f"data-{part.name}",
+            "data": _wire_json(part.data, exclude_none=True),
+        }
         return data if part.id is None else {**data, "id": part.id}
     tool: dict[str, Any] = {
         "type": f"tool-{part.tool_name}",
         "toolCallId": part.tool_call_id,
         "state": part.state,
-        "input": part.input,
+        "input": _wire_json(part.input, exclude_none=True),
     }
     if part.state == "output-available":
-        tool["output"] = part.output
+        tool["output"] = _wire_json(part.output)
     elif part.state == "output-error":
         tool["errorText"] = part.error
     return tool
@@ -158,8 +168,9 @@ class StreamRecord:
         Everything collected, in the order the client shows it.  A part keeps
         the position where it opened: a tool call's output lands on its
         existing entry.  Tool calls, sources, files and data parts are the
-        same objects as in their own lists.  Use :meth:`to_ui_parts` to get
-        them as AI SDK message parts.
+        same objects as in their own lists.  Text removed by either
+        ``stream_exclude`` or ``store_exclude`` is left out.  Use
+        :meth:`to_ui_parts` to get them as AI SDK message parts.
     finish_reason:
         The finish reason passed to ``finish()``.  ``None`` if the stream
         was terminated via ``abort()`` without a proper finish.
@@ -191,7 +202,6 @@ class StreamRecord:
     sources: list[SourceRecord] = field(default_factory=list)
     files: list[FileRecord] = field(default_factory=list)
     data_parts: list[DataPartRecord] = field(default_factory=list)
-    parts: list[PartRecord] = field(default_factory=list)
     finish_reason: str | None = None
     step_count: int = 0
     reasoning_tokens: int = 0
@@ -199,6 +209,7 @@ class StreamRecord:
     prompt_tokens: int | None = None
     created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     finished_at: datetime | None = None
+    parts: list[PartRecord] = field(default_factory=list)
 
     @property
     def total_output_tokens(self) -> int:
@@ -221,10 +232,15 @@ class StreamRecord:
         """
         The collected parts as AI SDK v6 ``UIMessage.parts``, ready for JSON.
 
-        Save them to show the message again exactly as it was streamed.  A
-        data part written again with the same name and ``id`` replaces the
-        earlier one in place, as in the client.  Preliminary tool outputs are
-        left out: a call without a final result keeps its input state.
+        Save them to show the message again as it was streamed.  A data part
+        written again with the same name and ``id`` replaces the earlier one
+        in place, as in the client.
+
+        Not included: preliminary tool outputs (a call without a final result
+        keeps its input state), input that was still streaming when a call
+        ended (its ``input`` is ``{}``), and anything written with
+        ``collect=False``.  A data part whose first write was not collected
+        appears where it was first collected.
         """
         ui_parts: list[dict[str, Any]] = []
         data_index: dict[tuple[str, str], int] = {}
@@ -236,7 +252,7 @@ class StreamRecord:
                     continue
                 data_index[key] = len(ui_parts)
             ui_parts.append(_ui_part(part))
-        return to_jsonable_python(ui_parts)
+        return ui_parts
 
     def to_dict(self) -> dict[str, Any]:
         """

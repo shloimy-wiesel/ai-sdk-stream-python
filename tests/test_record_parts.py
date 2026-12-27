@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from stream_helpers import collect
 
 from ai_sdk_stream_python import (
@@ -70,7 +70,7 @@ async def assert_matches_client(ctx: StreamContext) -> list[dict[str, Any]]:
     record, events = await recorded(ctx)
     ui_parts = record.to_ui_parts()
     assert ui_parts == client_parts(events)
-    json.dumps(ui_parts)
+    json.dumps(ui_parts, allow_nan=False)
     UIMessage.model_validate(
         {"id": record.message_id, "role": "assistant", "parts": ui_parts}
     )
@@ -176,15 +176,40 @@ async def test_content_with_collect_false_is_left_out():
     assert [p.get("text") for p in record.to_ui_parts()] == [None, "kept", " kept too"]
 
 
-async def test_text_filters_apply_to_parts():
+async def test_text_hidden_by_a_filter_is_not_in_the_parts():
     ctx = StreamContext(collect=True, stream_exclude=["<s>"], store_exclude=["<d>"])
-    await ctx.write_text("a")
     await ctx.write_text("<s>")
-    await ctx.write_text("<d>")
-    await ctx.write_text("b")
+    await ctx.write_source("s1", "https://example.com")
+    await ctx.write_text("a<d>")
+    await ctx.write_text("<s>b")
+    await ctx.write_reasoning("<s>")
     record, _ = await recorded(ctx)
-    assert record.text == "a<s>b"
-    assert [p.get("text") for p in record.to_ui_parts()] == [None, "a<s>b"]
+    assert record.text == "<s>a<s>b"
+    assert record.to_ui_parts() == [
+        {"type": "source-url", "sourceId": "s1", "url": "https://example.com"},
+        {"type": "step-start"},
+        {"type": "text", "text": "ab", "state": "done"},
+    ]
+
+
+async def test_part_opened_by_an_uncollected_write_keeps_its_position():
+    ctx = StreamContext(collect=True, tool_calls_in_reasoning=True)
+    await ctx.write_reasoning("a", collect=False)
+    await ctx.begin_tool_call("search", {})
+    await ctx.write_reasoning("b")
+    await ctx.write_text("c", collect=False)
+    await ctx.write_source("s1", "https://example.com")
+    await ctx.write_text("d")
+    await ctx.write_text("e")
+    record, _ = await recorded(ctx)
+    parts = record.to_ui_parts()
+    assert [(p["type"], p.get("text")) for p in parts] == [
+        ("step-start", None),
+        ("reasoning", "b"),
+        ("tool-search", None),
+        ("text", "de"),
+        ("source-url", None),
+    ]
 
 
 async def test_parts_share_the_records_of_the_other_lists():
@@ -199,15 +224,23 @@ async def test_parts_share_the_records_of_the_other_lists():
     assert data[0] is record.data_parts[0]
 
 
-async def test_output_models_become_json():
-    class Result(BaseModel):
-        n: int
+class Result(BaseModel):
+    my_id: int = Field(default=1, serialization_alias="myId")
+    note: str | None = None
 
+
+async def test_values_are_encoded_as_on_the_wire():
     ctx = StreamContext(collect=True)
-    handle = await ctx.begin_tool_call("search", {})
-    await ctx.complete_tool_call(handle.toolCallId, Result(n=1))
+    value = {"model": Result(), "nan": float("nan"), "none": None}
+    handle = await ctx.begin_tool_call("search", value)
+    await ctx.complete_tool_call(handle.toolCallId, value)
+    await ctx.write_data("stats", value, id="s")
     parts = await assert_matches_client(ctx)
-    assert parts[-1]["output"] == {"n": 1}
+    assert parts[1]["output"] == {
+        "model": {"my_id": 1, "note": None},
+        "nan": None,
+        "none": None,
+    }
 
 
 async def test_error_closes_running_cards_in_the_parts():
