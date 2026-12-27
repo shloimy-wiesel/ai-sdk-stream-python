@@ -348,6 +348,27 @@ class _AgentTools:
     closed: bool = False
     search: _ToolSearch = field(default_factory=_ToolSearch)
     flat_searches: dict[str, _ToolSearch] = field(default_factory=dict)
+    origins: dict[int, Any] = field(default_factory=dict)
+    retired: dict[int, Any] = field(default_factory=dict)
+
+    def open(self) -> None:
+        self.end_pause()
+        self.closed = False
+
+    def remember(self, call: Any) -> None:
+        # Retain the object while this request lives so Python cannot reuse
+        # its identity for a later invocation with the same provider ID.
+        self.origins[id(call)] = call
+
+    def admit(self, call: Any) -> bool:
+        """Ignore callbacks for completed runs, even after the next run opens."""
+        if self.closed or self.unregister_pause is not None:
+            return False
+        if call is not None:
+            if id(call) in self.retired:
+                return False
+            self.remember(call)
+        return True
 
     def end_pause(self) -> None:
         if self.unregister_pause is not None:
@@ -371,6 +392,8 @@ class _AgentTools:
     def close(self, ctx: StreamContext[Any]) -> None:
         self.closed = True
         self.end_pause()
+        self.retired.update(self.origins)
+        self.origins.clear()
         for call_id in self.pending:
             if not ctx.is_finished and ctx.has_open_tool_call(call_id):
                 ctx.fail_tool_call_nowait(call_id, "Tool run did not complete")
@@ -552,26 +575,29 @@ async def consume_agent_stream(
     streamed_reasoning: set[str] = set()
     reasoning_key: tuple[Any, ...] | None = None
     tools = await _active_tools(ctx)
-    tools.end_pause()
-    tools.closed = False
+    tools.open()
     resolved: set[str] = set()
     handoff_requests: dict[str, str] = {}
     handoffs = _handoff_names(_get(result, "current_agent"))
     failed = False
+
+    def close_tools() -> None:
+        if nested is not None:
+            nested.close()
+        else:
+            tools.close(ctx)
 
     def stop() -> None:
         # A hook may abort from the consumer task itself. Cancel the provider
         # immediately, even when it won't produce another event.
         if not result.is_complete:
             result.cancel()
-        if nested is not None:
-            nested.close()
-        tools.close(ctx)
+        close_tools()
 
     unregister = None
     try:
         if nested is not None:
-            nested._open(ctx)
+            nested._open(ctx, tools)
         unregister = ctx.cancel_on_disconnect(stop)
         if ctx.is_finished or ctx.is_disconnected:
             result.cancel()
@@ -622,6 +648,7 @@ async def consume_agent_stream(
                             continue
                         if not provider_id or provider_id in resolved:
                             continue
+                        tools.remember(raw)
                         if not ctx.has_open_tool_call(
                             ctx.current_tool_call_id(provider_id)
                         ):
@@ -645,6 +672,8 @@ async def consume_agent_stream(
             elif event.type == "run_item_stream_event":
                 name, item = tools.search.normalize(event)
                 if name == "tool_called":
+                    if _get(item.raw_item, "type") == "function_call":
+                        tools.remember(item.raw_item)
                     provider_id = _call_id(item.raw_item) or ""
                     if not ctx.has_open_tool_call(
                         ctx.current_tool_call_id(provider_id)
@@ -730,13 +759,10 @@ async def consume_agent_stream(
             if paused:
                 tools.unregister_pause = unregister
                 if nested is not None:
-                    nested._pause(tools.end_pause)
+                    nested._pause()
             else:
                 unregister()
-                if nested is not None:
-                    nested.close()
-        if not paused:
-            tools.close(ctx)
+                close_tools()
 
     if not ctx.is_finished and not ctx.is_disconnected:
         await _write_usage(ctx, result)
@@ -781,11 +807,11 @@ def agent_tool_stream_handler(
     async def on_stream(payload: AgentToolStreamEvent) -> None:
         if ctx.is_finished or ctx.is_disconnected:
             return
+        tools = await _active_tools(ctx)
+        if not tools.admit(payload.get("tool_call")):
+            return
         event = payload["event"]
         if event.type != "run_item_stream_event":
-            return
-        tools = await _active_tools(ctx)
-        if tools.closed or tools.unregister_pause is not None:
             return
         agent_name = getattr(payload.get("agent"), "name", None) or "agent"
         parent = _get(payload.get("tool_call"), "call_id") or ""
@@ -1234,7 +1260,7 @@ class NestedAgentTranscripts:
         self._runs: dict[_Origin, _ChildRun] = {}
         # Parent tool parts begun and not yet resolved in the current run.
         self._open_calls: dict[str, _Origin] = {}
-        self._unregister_pause: Callable[[], None] | None = None
+        self._tools: _AgentTools | None = None
         self._closed = False
         self._unrouted: set[str] = set()
 
@@ -1246,6 +1272,8 @@ class NestedAgentTranscripts:
             return
         agent_name = getattr(payload.get("agent"), "name", None) or "agent"
         call = payload.get("tool_call")
+        if self._tools is not None and not self._tools.admit(call):
+            return
         call_id = _get(call, "call_id")
         if not call_id or call_id == _FAKE_CALL_ID:
             if agent_name not in self._unrouted:
@@ -1345,11 +1373,11 @@ class NestedAgentTranscripts:
 
     # ── Parent lifecycle (called by consume_agent_stream) ─────────────────
 
-    def _open(self, ctx: StreamContext[Any]) -> None:
+    def _open(self, ctx: StreamContext[Any], tools: _AgentTools) -> None:
         """Start accepting callbacks for a new ``consume_agent_stream``."""
         if ctx is not self._ctx:
             raise ValueError("NestedAgentTranscripts must use the same StreamContext")
-        self._end_pause()
+        self._tools = tools
         self._closed = False
 
     def _parent_started(
@@ -1411,20 +1439,14 @@ class NestedAgentTranscripts:
         del self._runs[origin]
         return True
 
-    def _pause(self, unregister: Callable[[], None]) -> None:
+    def _pause(self) -> None:
         """Retain live child parts across an SDK approval interruption."""
-        self._unregister_pause = unregister
         for run in self._runs.values():
             self._publish(run)
         # The SDK can reconstruct function call objects when resuming.
         for origin in self._open_calls.values():
             origin.bound = False
         self._closed = True
-
-    def _end_pause(self) -> None:
-        if self._unregister_pause is not None:
-            self._unregister_pause()
-            self._unregister_pause = None
 
     def close(self) -> None:
         """
@@ -1434,7 +1456,6 @@ class NestedAgentTranscripts:
         Called automatically when the run ends or its stream closes. Call
         explicitly to abandon an approval while keeping the stream open.
         """
-        self._end_pause()
         self._closed = True
         writable = not self._ctx.is_finished
         for run in self._runs.values():
@@ -1457,6 +1478,9 @@ class NestedAgentTranscripts:
         self._runs.clear()
         self._early.clear()
         self._open_calls.clear()
+        if self._tools is not None:
+            self._tools.close(self._ctx)
+            self._tools = None
 
     def _raise_pending(self) -> None:
         """Re-raise a stored error of a card the parent opened but never closed."""

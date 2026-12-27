@@ -1048,22 +1048,53 @@ async def test_run_failure_closes_flat_child_tools(stop: str):
 
 async def test_flat_callbacks_are_ignored_between_runs():
     ctx = StreamContext(collect=True)
-    child = nested_via(
-        agent_tool_stream_handler(ctx, nested_tool_calls=True),
-        RESEARCHER,
-        fn_call("same", "research"),
-    )
-    await consume_agent_stream(FakeRun([]), ctx)  # type: ignore[arg-type]
+    handler = agent_tool_stream_handler(ctx, nested_tool_calls=True)
+    child = nested_via(handler, RESEARCHER, fn_call("same", "research"))
+    first = FakeRun([child(message("first", RESEARCHER))])
+    await consume_agent_stream(first, ctx)  # type: ignore[arg-type]
     await child(tool_called("late", "fetch", {}))()
     await child(message("late", RESEARCHER))()
+    fresh = nested_via(handler, RESEARCHER, fn_call("same", "research"))
     resumed = FakeRun(
-        [child(tool_called("fresh", "fetch", {})), child(tool_output("fresh", "ok"))]
+        [
+            child(tool_called("late", "fetch", {})),
+            child(tool_output("late", "stale")),
+            fresh(tool_called("fresh", "fetch", {})),
+            fresh(tool_output("fresh", "ok")),
+        ]
     )
     await consume_agent_stream(resumed, ctx)  # type: ignore[arg-type]
     await ctx.finish()
     assert ctx.record is not None
     assert [t.output for t in ctx.record.tool_calls] == ["ok"]
     assert "late" not in json.dumps(await collect(ctx))
+
+
+async def test_abandoning_paused_transcripts_closes_flat_cards_too():
+    ctx = StreamContext(collect=True)
+    nested = NestedAgentTranscripts(ctx)
+    parent = fn_call("p", "research")
+    flat = nested_via(
+        agent_tool_stream_handler(ctx, nested_tool_calls=True), RESEARCHER, parent
+    )
+    child = nested_via(nested, RESEARCHER, parent)
+    run = FakeRun(
+        [
+            call_item_done(parent),
+            child(text("partial")),
+            flat(tool_called("inner", "fetch", {})),
+        ]
+    )
+    run.interruptions = [object()]
+    await consume_agent_stream(run, ctx, nested=nested)  # type: ignore[arg-type]
+    nested.close()
+    await flat(tool_called("late", "fetch", {}))()
+    await ctx.finish()
+    assert ctx.record is not None
+    outer, inner = ctx.record.tool_calls
+    assert outer.state == inner.state == "output-error"
+    assert child_texts(outer.preliminary_output) == ["partial"]
+    assert types(await collect(ctx)).count("tool-output-error") == 2
 
 
 async def test_child_first_flat_tool_cannot_claim_parent_id():
