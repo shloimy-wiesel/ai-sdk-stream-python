@@ -29,6 +29,10 @@ from agents import (
     RunConfig,
     Runner,
     RunState,
+    ShellCallOutcome,
+    ShellCommandOutput,
+    ShellResult,
+    ShellTool,
     ToolSearchTool,
     function_tool,
 )
@@ -56,6 +60,7 @@ from openai.types.responses import (
     ResponseCreatedEvent,
     ResponseCustomToolCall,
     ResponseFileSearchToolCall,
+    ResponseFunctionShellToolCall,
     ResponseFunctionToolCall,
     ResponseFunctionWebSearch,
     ResponseOutputItemDoneEvent,
@@ -2213,6 +2218,36 @@ async def test_approval_resume_uses_the_original_card(serialized: bool, early: b
         assert sum(not event.get("preliminary") for event in outputs) == 1
 
 
+async def test_rejected_agent_approvals_fail_without_running_children():
+    ctx = StreamContext(collect=True)
+    nested = NestedAgentTranscripts(ctx)
+    config = RunConfig(tracing_disabled=True)
+    child_model = ScriptedModel(_child_turn)
+    child = Agent(name="Researcher", model=child_model)
+    tool = child.as_tool(
+        "research", "Research", needs_approval=True, on_stream=nested.on_stream
+    )
+    model = ScriptedModel(_parent_turn)
+    parent = Agent(name="Main", model=model, tools=[tool])
+
+    async def work(ctx: StreamContext) -> None:
+        run = Runner.run_streamed(parent, "go", run_config=config)
+        await consume_agent_stream(run, ctx, nested=nested)
+        state = await RunState.from_string(parent, run.to_state().to_string())
+        for interruption in state.get_interruptions():
+            state.reject(interruption)
+        resumed = Runner.run_streamed(parent, state, run_config=config)
+        await consume_agent_stream(resumed, ctx, nested=nested)
+
+    await ctx.run(work)
+    events = await collect(ctx)
+    assert not child_model.inputs
+    assert ctx.record is not None
+    assert [card.state for card in ctx.record.tool_calls] == ["output-error"] * 2
+    assert types(events).count("tool-output-error") == 2
+    assert "Tool execution was not approved." in str(model.inputs[-1])
+
+
 async def test_approved_tool_raising_closes_original_card():
     @function_tool(needs_approval=True, failure_error_function=None)
     def fetch() -> str:
@@ -2297,19 +2332,20 @@ async def run_child_approval(
     async def work(ctx: StreamContext) -> None:
         await consume_agent_stream(run, ctx, nested=nested)
         paused.set()
-        if stop not in ("resume", "restore", "detector"):
+        if stop not in ("resume", "restore", "reject", "detector"):
             await asyncio.Event().wait()
         state = run.to_state()
         if stop == "restore":
             state = await RunState.from_string(parent, state.to_string())
-        state.approve(state.get_interruptions()[0])
+        decision = state.reject if stop == "reject" else state.approve
+        decision(state.get_interruptions()[0])
         resumed = Runner.run_streamed(parent, state, run_config=config)
         await consume_agent_stream(resumed, ctx, nested=nested)
 
     task = await ctx.run(work)
     await asyncio.wait_for(paused.wait(), 30)
     assert len(run.interruptions) == 1
-    if stop in ("resume", "restore", "detector"):
+    if stop in ("resume", "restore", "reject", "detector"):
         await task
     else:
         assert ctx.has_open_tool_call(parent_id)
@@ -2322,6 +2358,21 @@ async def run_child_approval(
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(task, 1)
     return await collect(ctx), ctx
+
+
+async def test_child_rejection_marks_only_the_denied_tool_failed():
+    events, ctx = await run_child_approval("reject")
+    assert ctx.record is not None
+    [parent] = ctx.record.tool_calls
+    assert parent.state == "output-available"
+    assert "error" not in types(events)
+    [inner] = [
+        part
+        for part in parent.output["message"]["parts"]
+        if part["type"] == "dynamic-tool"
+    ]
+    assert inner["state"] == "output-error"
+    assert inner["errorText"] == "Tool execution was not approved."
 
 
 @pytest.mark.parametrize("stop", ["resume", "restore"])
@@ -2917,6 +2968,67 @@ async def test_adapter_state_stays_out_of_the_user_store():
     await ctx.store.set("user", "ada")
     await consume_agent_stream(FakeRun([text("hi")]), ctx)  # type: ignore[arg-type]
     assert ctx.store.snapshot() == {"user": "ada"}
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        ShellCallOutcome(type="timeout"),
+        ShellCallOutcome(type="exit", exit_code=1),
+        ShellCallOutcome(type="exit", exit_code=0),
+    ],
+)
+async def test_nested_shell_command_outcomes_keep_partial_output(
+    outcome: ShellCallOutcome,
+):
+    def child_turn(items: Any):
+        if "shell_call_output" in str(items):
+            return ["finished"], [_out_message("finished")]
+        return [], [
+            ResponseFunctionShellToolCall(
+                id="shell",
+                call_id="s",
+                type="shell_call",
+                status="completed",
+                action={"commands": ["first", "second"]},
+            )
+        ]
+
+    def execute(request: Any):
+        return ShellResult(
+            output=[
+                ShellCommandOutput(
+                    stdout="first", outcome=ShellCallOutcome(type="exit", exit_code=0)
+                ),
+                ShellCommandOutput(stdout="partial", outcome=outcome),
+            ]
+        )
+
+    ctx = StreamContext()
+    nested = NestedAgentTranscripts(ctx)
+    child = Agent(
+        name="Child",
+        model=ScriptedModel(child_turn),
+        tools=[ShellTool(executor=execute)],
+    )
+    parent = Agent(
+        name="Main",
+        model=ScriptedModel(_parent_turn),
+        tools=[child.as_tool("research", "Research", on_stream=nested.on_stream)],
+    )
+    run = Runner.run_streamed(parent, "go", run_config=RunConfig(tracing_disabled=True))
+    await ctx.run(lambda ctx: consume_agent_stream(run, ctx, nested=nested))
+    events = await collect(ctx)
+    for call_id in ("call_a", "call_b"):
+        final = tool_outputs(events, call_id)[-1]["output"]
+        assert final["result"] == "finished"
+        [part] = [p for p in final["message"]["parts"] if p["type"] == "dynamic-tool"]
+        success = outcome.exit_code == 0
+        assert part["state"] == ("output-available" if success else "output-error")
+        rendered = part["output" if success else "errorText"]
+        assert "first" in rendered and "partial" in rendered
+        if outcome.type == "timeout":
+            assert "timeout" in rendered
 
 
 @pytest.mark.parametrize("search_id", ["search", None])

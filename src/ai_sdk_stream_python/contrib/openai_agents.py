@@ -79,6 +79,7 @@ ToolErrorDetector = Callable[["ToolCallOutputItem"], "str | None"]
 #: Text returned by the SDK's ``default_tool_error_function`` when a function
 #: tool raises.  The SDK reports tool failures as ordinary string outputs.
 SDK_DEFAULT_TOOL_ERROR = "An error occurred while running the tool. Please try again."
+_SDK_REJECTION = "Tool execution was not approved."
 _SDK_TIMEOUT = re.compile(r"Tool '[^']+' timed out after [\d.e+-]+ seconds\.")
 
 _MCP_EVENTS = frozenset(
@@ -204,7 +205,9 @@ def _default_tool_error(item: ToolCallOutputItem) -> str | None:
     if isinstance(output, BaseException):
         return str(output) or type(output).__name__
     if isinstance(output, str):
-        if output == SDK_DEFAULT_TOOL_ERROR or _SDK_TIMEOUT.fullmatch(output):
+        if output in (SDK_DEFAULT_TOOL_ERROR, _SDK_REJECTION) or _SDK_TIMEOUT.fullmatch(
+            output
+        ):
             return output
         # Older SDK versions appended internal exception details.
         if output.startswith(
@@ -263,6 +266,15 @@ def _output_result(item: Any, detect: ToolErrorDetector) -> _ToolResult:
     """Result of a ``tool_output`` item, classified by *detect*."""
     raw = item.raw_item
     status = _get(raw, "status")
+    if _get(raw, "type") == "shell_call_output":
+        # The executor itself can complete even when a command timed out.
+        # Preserve the SDK's rendered partial output, including earlier commands.
+        for entry in _get(raw, "output") or ():
+            outcome = _get(entry, "outcome")
+            if _get(outcome, "type") == "timeout":
+                return _ToolFailure(f"Shell timeout: {item.output}".rstrip())
+            if _get(outcome, "exit_code") not in (None, 0):
+                return _ToolFailure(str(item.output) or "Shell command failed")
     if status in ("failed", "cancelled", "incomplete"):
         return _ToolFailure(str(_get(raw, "output") or f"Tool {status}"))
     if _get(raw, "type") == "tool_search_output":
@@ -914,9 +926,8 @@ async def consume_agent_stream(
         ``(ToolCallOutputItem) -> str | None`` returning the error text when a
         tool output is a failure.  The SDK reports tool exceptions as ordinary
         outputs produced by the tool's ``failure_error_function``, so the
-        default only recognises exception objects and the SDK's default
-        failure message (:data:`SDK_DEFAULT_TOOL_ERROR`).  Supply your own
-        when you use a custom ``failure_error_function``.
+        default recognises exception objects and the SDK's standard failure,
+        timeout and rejection messages. Supply your own for custom messages.
     on_mcp_event:
         Called with ``(event, ctx)`` for MCP list-tools / approval run items,
         which are ignored by default.  May be sync or async.

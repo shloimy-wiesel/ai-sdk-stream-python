@@ -400,8 +400,10 @@ Notes:
 
 - **Tool errors.** The SDK reports a raising tool as an ordinary string output
   (from the tool's `failure_error_function`). By default, exception objects and the
-  SDK's default failure and timeout messages become `tool-output-error`. If you use a custom
-  `failure_error_function`, pass `detect_tool_error=lambda item: ...`. A run
+  SDK's default failure, timeout and approval rejection messages become
+  `tool-output-error`. For custom messages or successful output that matches
+  one of those strings, pass `detect_tool_error=lambda item: ...`. A shell
+  command timeout or nonzero exit retains partial output in `errorText`. A run
   exception also fails any tools still executing. For Python return objects
   that cannot be encoded as JSON, the adapter uses the SDK's serialized output.
 - **CustomTool exceptions.** The SDK turns exceptions from a raw-string
