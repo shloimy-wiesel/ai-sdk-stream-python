@@ -245,8 +245,9 @@ again as it was streamed (reasoning, tool cards and text in place), save
 await db.insert({"id": record.message_id, "role": "assistant", "parts": record.to_ui_parts()})
 ```
 
-`record.parts` holds the same content as typed records, for example to shorten large
-tool outputs before saving. Neither includes text removed by `stream_exclude` or
+The result is a separate copy, so shorten large tool outputs there before saving.
+`record.parts` holds the same content as typed records. Don't edit those in place: they
+share values with events that may not have been sent yet. Neither includes text removed by `stream_exclude` or
 `store_exclude`, or events pushed with `ctx.write()` / `write_event_to_stream()`.
 `to_ui_parts()` also leaves out preliminary tool outputs.
 
