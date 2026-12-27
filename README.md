@@ -237,6 +237,20 @@ record = ctx.record
 await db.insert(record.to_dict())
 ```
 
+`to_dict()` groups content by kind, so it loses the order. To show a saved message
+again as it was streamed (reasoning, tool cards and text in place), save
+`record.to_ui_parts()`. It returns AI SDK `UIMessage.parts`, ready for JSON:
+
+```python
+await db.insert({"id": record.message_id, "role": "assistant", "parts": record.to_ui_parts()})
+```
+
+The result is a separate copy, so shorten large tool outputs there before saving.
+`record.parts` holds the same content as typed records. Don't edit those in place: they
+share values with events that may not have been sent yet. Neither includes text removed by `stream_exclude` or
+`store_exclude`, or events pushed with `ctx.write()` / `write_event_to_stream()`.
+`to_ui_parts()` also leaves out preliminary tool outputs.
+
 Preliminary tool outputs never count as results: they are stored in
 `ToolCallRecord.preliminary_output`, while `output` and `state` change only on
 `complete_tool_call` / `fail_tool_call` (`tc.is_complete` tells them apart).
