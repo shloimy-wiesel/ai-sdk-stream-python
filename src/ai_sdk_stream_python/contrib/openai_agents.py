@@ -374,11 +374,24 @@ class _SearchItem:
     tool_name: str = "tool_search"
 
 
+def _executing_calls(result: Any) -> list[Any]:
+    """
+    Top-level call objects a resumed run is executing.
+
+    The SDK can rebuild call objects on resume without emitting them again, and
+    has no public accessor for the rebuilt ones. Without this attribute callers
+    fall back to comparing signatures.
+    """
+    processed = _get(_get(result, "_state"), "_last_processed_response")
+    return [_get(run, "tool_call") for run in _get(processed, "functions") or ()]
+
+
 @dataclass
 class _FlatInvocation:
     """Local tool IDs and search items belong to one SDK invocation."""
 
-    calls: dict[str, str] = field(default_factory=dict)
+    # Child call ID → open cards, oldest first.
+    calls: dict[str, list[str]] = field(default_factory=dict)
     search: _ToolSearch = field(default_factory=_ToolSearch)
 
 
@@ -395,25 +408,40 @@ class _AgentTools:
     origins: dict[int, Any] = field(default_factory=dict)
     retired: dict[int, Any] = field(default_factory=dict)
     restored: dict[int, Any] = field(default_factory=dict)
-    resumable: dict[str, Any] = field(default_factory=dict)
+    # The subset of origins called by the top-level agent.
+    parents: dict[int, Any] = field(default_factory=dict)
+    # Calls carried over an approval pause, best match first.
+    suspended: list[Any] = field(default_factory=list)
+    result: Any = None
+    # Origins that have received a callback.
+    called: set[int] = field(default_factory=set)
 
     def open(self, result: RunResultStreaming) -> None:
-        # Some SDK versions copy a pending call for execution. Only allow
-        # aliases for calls carried over by the actual resumed run.
-        self.resumable.clear()
-        if self.unregister_pause is not None:
-            for item in _get(result, "new_items", ()):
-                raw = _get(item, "raw_item")
-                if _get(item, "type") == "tool_call_item" and id(raw) in self.origins:
-                    self.resumable[_get(raw, "call_id")] = self.origin_for(raw)
         self.end_pause()
         self.closed = False
+        self.result = result
 
     def pause(self, unregister: Callable[[], None]) -> None:
         self.unregister_pause = unregister
+        # The consumer can see several copies of one call. Prefer the one its
+        # callbacks used, then the latest: the SDK's execution input.
+        originals = {
+            id(raw): raw
+            for raw in map(self.origin_for, reversed(self.origins.values()))
+        }
+        self.suspended = sorted(
+            originals.values(), key=lambda raw: id(raw) not in self.called
+        )
 
     def origin_for(self, call: Any) -> Any:
         return self.restored.get(id(call), call)
+
+    def remember_parent(self, call: Any) -> None:
+        """Record a call made by the top-level agent."""
+        # A model may emit the same object again as a new invocation.
+        self.retired.pop(id(call), None)
+        self.parents[id(call)] = call
+        self.remember(call)
 
     def remember(self, call: Any) -> None:
         # Retain the object while this request lives so Python cannot reuse
@@ -427,26 +455,43 @@ class _AgentTools:
         if call is not None:
             if id(call) in self.retired:
                 return False
-            provider_id = _get(call, "call_id")
-            original = self.resumable.get(provider_id)
-            if original is not None:
-                if self.origin_for(call) is original:
-                    del self.resumable[provider_id]
-                elif id(call) not in self.origins and _same_call(original, call):
+            executing = _executing_calls(self.result)
+            if any(call is known for known in executing):
+                self.remember_parent(call)
+            original = self.origin_for(call)
+            if self.suspended and id(call) not in self.called:
+                original = self._resumed_from(call, executing) or call
+                if original is not call:
                     self.restored[id(call)] = original
-                    del self.resumable[provider_id]
+            self.suspended = [raw for raw in self.suspended if raw is not original]
+            self.called.update((id(call), id(original)))
             self.remember(call)
         return True
+
+    def _resumed_from(self, call: Any, executing: list[Any]) -> Any:
+        """The call that *call* continues when the SDK rebuilt it on resume."""
+        # A deeper agent can repeat the signature of a paused top-level call.
+        ambiguous = any(_same_call(known, call) for known in executing)
+        for raw in self.suspended:
+            if raw is call:
+                return raw
+            if _same_call(raw, call) and (
+                not ambiguous or (id(raw) in self.parents) == (id(call) in self.parents)
+            ):
+                return raw
+        return None
 
     def track(self, wire_id: str) -> None:
         self.pending.add(wire_id)
 
     def finish_parent(self, provider_id: str, wire_id: str) -> None:
         self.pending.discard(wire_id)
-        self.resumable.pop(provider_id, None)
-        for key, raw in list(self.origins.items()):
-            if _get(raw, "call_id") == provider_id:
-                self.retired[key] = self.origins.pop(key)
+        for key, raw in list(self.parents.items()):
+            if _call_id(raw) == provider_id:
+                del self.parents[key]
+                self.retired[key] = raw
+                self.origins.pop(key, None)
+                self.called.discard(key)
                 self.flat.pop(key, None)
                 self.restored.pop(key, None)
 
@@ -476,11 +521,10 @@ class _AgentTools:
             if name == "tool_called":
                 wire_id = await _begin_tool(ctx, item, _make_id())
                 if ctx.has_open_tool_call(wire_id):
-                    invocation.calls[local_id] = wire_id
+                    invocation.calls.setdefault(local_id, []).append(wire_id)
                     self.track(wire_id)
-            elif call_id := invocation.calls.get(local_id):
-                await self.resolve(ctx, call_id, item, detect)
-                del invocation.calls[local_id]
+            elif cards := invocation.calls.get(local_id):
+                await self.resolve(ctx, cards.pop(0), item, detect)
         except Exception as exc:
             # The SDK logs and swallows callback failures. Surface the
             # original exception to the consumer before parent success.
@@ -518,7 +562,10 @@ class _AgentTools:
         self.flat.clear()
         self.search.pending.clear()
         self.restored.clear()
-        self.resumable.clear()
+        self.parents.clear()
+        self.suspended.clear()
+        self.called.clear()
+        self.result = None
         self.callback_error = None
 
 
@@ -766,7 +813,7 @@ async def consume_agent_stream(
                             continue
                         if not provider_id or provider_id in resolved:
                             continue
-                        tools.remember(raw)
+                        tools.remember_parent(raw)
                         if not ctx.has_open_tool_call(
                             ctx.current_tool_call_id(provider_id)
                         ):
@@ -791,7 +838,7 @@ async def consume_agent_stream(
                 name, item = tools.search.normalize(event)
                 if name == "tool_called":
                     if _get(item.raw_item, "type") == "function_call":
-                        tools.remember(item.raw_item)
+                        tools.remember_parent(item.raw_item)
                     provider_id = _call_id(item.raw_item) or ""
                     if not ctx.has_open_tool_call(
                         ctx.current_tool_call_id(provider_id)

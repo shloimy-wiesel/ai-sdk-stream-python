@@ -28,6 +28,7 @@ from agents import (
     MaxTurnsExceeded,
     RunConfig,
     Runner,
+    RunState,
     ToolSearchTool,
     function_tool,
 )
@@ -1834,13 +1835,13 @@ async def test_reused_call_id_gets_a_fresh_transcript():
 
     def script(t: NestedAgentTranscripts) -> list[Any]:
         child = nested_via(t, RESEARCHER, parent)
-        next_child = nested_via(t, RESEARCHER, parent.model_copy())
         return [
-            tool_called("call_a", "research", {}),
+            call_item_done(parent),
             child(text("first")),
             tool_output("call_a", "1"),
-            tool_called("call_a", "research", {}),
-            next_child(text("second")),
+            response_created(),
+            call_item_done(parent),
+            child(text("second")),
             tool_output("call_a", "2"),
         ]
 
@@ -2436,6 +2437,226 @@ async def test_custom_tool_error_marker_keeps_identical_successful_result():
         for i in run.new_items
         if isinstance(i, ToolCallOutputItem)
     )
+
+
+@pytest.mark.parametrize("serialized", [False, True])
+@pytest.mark.parametrize("flat", [False, True])
+async def test_deeper_resume_cannot_claim_a_sibling_awaiting_approval(
+    serialized: bool, flat: bool
+):
+    """A resumed deeper call can repeat the signature of a call still paused."""
+    sibling = f"sibling_{serialized}_{flat}"
+
+    @function_tool(needs_approval=True)
+    def fetch() -> str:
+        return "approved"
+
+    def after_tool(tag: str, call: ResponseFunctionToolCall):
+        def turn(items: Any):
+            if "function_call_output" in str(items):
+                return [f"{tag}-after"], [_out_message(f"{tag}-after")]
+            return [f"{tag}-before"], [_out_message(f"{tag}-before"), call]
+
+        return turn
+
+    def research_turn(items: Any):
+        if "beta" in str(items) and "alpha" not in str(items):
+            return ["B-final"], [_out_message("B-final")]
+        return after_tool("A", fn_call(sibling, "research", {"input": "beta"}))(items)
+
+    def parent_turn(items: Any):
+        if "function_call_output" in str(items):
+            return ["done"], [_out_message("done")]
+        return [], [
+            fn_call(f"a_{sibling}", "research", {"input": "alpha"}),
+            fn_call(sibling, "research", {"input": "beta"}),
+        ]
+
+    async def beta_only(_ctx: Any, params: dict[str, Any], _call_id: str) -> bool:
+        return params["input"] == "beta"
+
+    ctx = StreamContext(collect=True)
+    nested = None if flat else NestedAgentTranscripts(ctx, throttle=0)
+    on_stream = (
+        nested.on_stream
+        if nested
+        else agent_tool_stream_handler(ctx, nested_tool_calls=True)
+    )
+    config = RunConfig(tracing_disabled=True)
+    deep_model = ScriptedModel(after_tool("deep", fn_call("inner", "fetch")))
+    deep = Agent(name="Deeper", model=deep_model, tools=[fetch])
+    researcher = Agent(
+        name="Researcher",
+        model=ScriptedModel(research_turn),
+        tools=[deep.as_tool("research", "Deep", on_stream=on_stream)],
+    )
+    outer = researcher.as_tool(
+        "research", "Research", on_stream=on_stream, needs_approval=beta_only
+    )
+    parent = Agent(name="Main", model=ScriptedModel(parent_turn), tools=[outer])
+
+    run = Runner.run_streamed(parent, "go", run_config=config)
+    await consume_agent_stream(run, ctx, nested=nested)
+    if len(run.interruptions) == 3:
+        pytest.skip("SDK 0.19 shares pending approvals between identical calls")
+    assert len(run.interruptions) == 2
+    # Approve the deeper call first, leaving the sibling at its approval gate.
+    for name in ("fetch", "research"):
+        state = run.to_state()
+        if serialized:
+            state = await RunState.from_json(
+                parent, json.loads(json.dumps(state.to_json()))
+            )
+        [approval] = [i for i in state.get_interruptions() if i.name == name]
+        state.approve(approval)
+        run = Runner.run_streamed(parent, state, run_config=config)
+        await consume_agent_stream(run, ctx, nested=nested)
+    assert not run.interruptions
+    await ctx.finish()
+
+    events = await collect(ctx)
+    assert "tool-output-error" not in types(events)
+    outputs = tool_outputs(events, sibling)
+    assert "deep" not in json.dumps(outputs)
+    assert ctx.record is not None
+    results = {t.tool_call_id: t.output for t in ctx.record.tool_calls}
+    if flat:
+        assert results[sibling] == "B-final"
+        assert results[f"a_{sibling}"] == "A-after"
+        assert sorted(map(str, results.values())) == [
+            "A-after",
+            "B-final",
+            "approved",
+            "deep-after",
+        ]
+    else:
+        assert child_texts(results[sibling]) == ["B-final"]
+        assert child_texts(results[f"a_{sibling}"]) == ["A-before", "A-after"]
+
+
+def resumes_with(run: FakeRun, *calls: ResponseFunctionToolCall) -> FakeRun:
+    """Expose the rebuilt call objects as the SDK does on resume."""
+    functions = [SimpleNamespace(tool_call=call) for call in calls]
+    run._state = SimpleNamespace(  # type: ignore[attr-defined]
+        _last_processed_response=SimpleNamespace(functions=functions)
+    )
+    return run
+
+
+async def test_resumed_transcript_waits_for_its_own_call():
+    ctx = StreamContext(collect=True)
+    nested = NestedAgentTranscripts(ctx, throttle=0)
+    call = fn_call("same", "research")
+    child = nested_via(nested, RESEARCHER, call)
+    run = FakeRun([call_item_done(call), child(message("before", RESEARCHER))])
+    run.interruptions = [object()]
+    await consume_agent_stream(run, ctx, nested=nested)  # type: ignore[arg-type]
+    rebuilt = call.model_copy()
+    child = nested_via(nested, RESEARCHER, rebuilt)
+    deeper = nested_via(nested, RESEARCHER, call.model_copy())
+    script = [
+        deeper(message("deeper", RESEARCHER)),
+        child(response_created()),
+        child(message("after", RESEARCHER)),
+        tool_output("same", "ok"),
+    ]
+    run = resumes_with(FakeRun(script), rebuilt)
+    await consume_agent_stream(run, ctx, nested=nested)  # type: ignore[arg-type]
+    await ctx.finish()
+    assert "deeper" not in json.dumps(await collect(ctx))
+    assert ctx.record is not None
+    assert child_texts(ctx.record.tool_calls[0].output) == ["before", "after"]
+
+
+@pytest.mark.parametrize("resume", [False, True])
+async def test_overlapping_flat_calls_with_identical_ids_stay_separate(resume: bool):
+    ctx = StreamContext(collect=True)
+    handler = agent_tool_stream_handler(ctx, nested_tool_calls=True)
+    # The top-level call and a deeper one, sharing an ID and a signature.
+    top, deeper = fn_call("same", "research"), fn_call("same", "research")
+    first, second = (nested_via(handler, RESEARCHER, c) for c in (top, deeper))
+    opening = [
+        call_item_done(top),
+        first(tool_called("inner", "fetch", {"n": 1})),
+        second(tool_called("inner", "fetch", {"n": 2})),
+    ]
+    if resume:
+        run = FakeRun(opening)
+        run.interruptions = [object()]
+        await consume_agent_stream(run, ctx)  # type: ignore[arg-type]
+        top, deeper = top.model_copy(), deeper.model_copy()
+        first, second = (nested_via(handler, RESEARCHER, c) for c in (top, deeper))
+        opening = []
+    run = FakeRun(
+        [
+            *opening,
+            second(tool_output("inner", "two")),
+            first(tool_output("inner", "one")),
+            tool_output("same", "ok"),
+        ]
+    )
+    if resume:
+        resumes_with(run, top)
+    await consume_agent_stream(run, ctx)  # type: ignore[arg-type]
+    assert ctx.record is not None
+    assert [(t.input, t.output) for t in ctx.record.tool_calls] == [
+        ({}, "ok"),
+        ({"n": 1}, "one"),
+        ({"n": 2}, "two"),
+    ]
+
+
+async def test_flat_child_repeating_an_open_id_resolves_every_card():
+    ctx = StreamContext(collect=True)
+    handler = agent_tool_stream_handler(ctx, nested_tool_calls=True)
+    child = nested_via(handler, RESEARCHER, fn_call("p", "research"))
+    run = FakeRun(
+        [
+            child(tool_called("inner", "fetch", {"n": 1})),
+            child(tool_called("inner", "fetch", {"n": 2})),
+            child(tool_output("inner", "one")),
+            child(tool_output("inner", "two")),
+        ]
+    )
+    await consume_agent_stream(run, ctx)  # type: ignore[arg-type]
+    assert ctx.record is not None
+    assert [t.output for t in ctx.record.tool_calls] == ["one", "two"]
+
+
+@pytest.mark.parametrize("transcripts", [False, True])
+async def test_completed_sibling_cannot_write_during_another_resume(transcripts: bool):
+    ctx = StreamContext(collect=True)
+    nested = NestedAgentTranscripts(ctx, throttle=0) if transcripts else None
+    flat = agent_tool_stream_handler(ctx, nested_tool_calls=True)
+    done, waiting = fn_call("a", "research"), fn_call("b", "research")
+    late, live = (nested_via(flat, RESEARCHER, c) for c in (done, waiting))
+    transcript = nested_via(nested or flat, RESEARCHER, done)
+    run = FakeRun(
+        [
+            call_item_done(done),
+            call_item_done(waiting),
+            transcript(message("on time", RESEARCHER)),
+            tool_output("a", "A"),
+        ]
+    )
+    run.interruptions = [object()]
+    await consume_agent_stream(run, ctx, nested=nested)  # type: ignore[arg-type]
+    resumed = FakeRun(
+        [
+            late(tool_called("stale", "fetch", {})),
+            late(message("stale", RESEARCHER)),
+            transcript(message("stale", RESEARCHER)),
+            live(message("live", RESEARCHER)),
+            tool_output("b", "B"),
+        ]
+    )
+    await consume_agent_stream(resumed, ctx, nested=nested)  # type: ignore[arg-type]
+    await ctx.finish()
+    events = json.dumps(await collect(ctx))
+    assert "stale" not in events
+    assert "live" in events
+    assert ctx.record is not None
+    assert [t.tool_call_id for t in ctx.record.tool_calls] == ["a", "b"]
 
 
 @pytest.mark.parametrize("search_id", ["search", None])
