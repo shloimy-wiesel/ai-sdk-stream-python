@@ -404,6 +404,13 @@ Notes:
   `failure_error_function`, pass `detect_tool_error=lambda item: ...`. A run
   exception also fails any tools still executing. For Python return objects
   that cannot be encoded as JSON, the adapter uses the SDK's serialized output.
+- **CustomTool exceptions.** The SDK turns exceptions from a raw-string
+  `CustomTool` into ordinary text with no failure status. Import
+  `with_custom_tool_errors` from `ai_sdk_stream_python.contrib.openai_agents`
+  and pass `tools=[with_custom_tool_errors(my_tool)]` to the agent. This
+  returns a copy that marks failures in SDK-only metadata so the default
+  detector can distinguish an exception from an identical successful result.
+  The model sees the original SDK output in both cases.
 - **When the card appears.** The SDK queues `tool_called` only once the step's
   tools have *returned*, so a card built from it alone would pop up already
   finished. Calls the SDK runs itself (`function_call`) are therefore opened

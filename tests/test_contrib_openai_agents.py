@@ -24,6 +24,7 @@ from agents import (
     Agent,
     AgentToolStreamEvent,
     ApplyPatchTool,
+    CustomTool,
     MaxTurnsExceeded,
     RunConfig,
     Runner,
@@ -50,7 +51,9 @@ from openai.types.responses import (
     ResponseApplyPatchToolCall,
     ResponseCodeInterpreterToolCall,
     ResponseCompletedEvent,
+    ResponseComputerToolCall,
     ResponseCreatedEvent,
+    ResponseCustomToolCall,
     ResponseFileSearchToolCall,
     ResponseFunctionToolCall,
     ResponseFunctionWebSearch,
@@ -75,6 +78,7 @@ from ai_sdk_stream_python.contrib.openai_agents import (
     agent_tool_stream_handler,
     consume_agent_stream,
     unwrap_subagent_output,
+    with_custom_tool_errors,
 )
 
 MAIN = Agent(name="Main")
@@ -540,6 +544,38 @@ async def test_failed_hosted_tools_keep_their_input(raw: Any, expected: dict):
     assert part["input"] == expected
 
 
+async def test_batched_computer_actions_preserve_order_in_both_scopes():
+    actions = [{"type": "type", "text": "hello"}, {"type": "wait"}]
+    raw = ResponseComputerToolCall(
+        id="item",
+        call_id="computer",
+        pending_safety_checks=[],
+        type="computer_call",
+        status="completed",
+        actions=actions,
+    )
+    event = RunItemStreamEvent(
+        name="tool_called", item=ToolCallItem(agent=MAIN, raw_item=raw)
+    )
+
+    def script(t: NestedAgentTranscripts) -> list[Any]:
+        child = nested_via(t, RESEARCHER, fn_call("p", "research"))
+        return [
+            event,
+            tool_output("computer", "done"),
+            tool_called("p", "research", {}),
+            child(event),
+            child(tool_output("computer", "done")),
+            tool_output("p", "ok"),
+        ]
+
+    events, ctx, _ = await run_nested(script)
+    assert ctx.record is not None
+    assert ctx.record.tool_calls[0].input == {"actions": actions}
+    parts = tool_outputs(events, "p")[-1]["output"]["message"]["parts"]
+    assert parts[1]["input"] == {"actions": actions}
+
+
 async def test_reused_child_hosted_tool_id_gets_a_new_part():
     def script(t: NestedAgentTranscripts) -> list[Any]:
         child = nested_via(t, RESEARCHER, fn_call("p", "research"))
@@ -986,23 +1022,16 @@ async def test_nested_tool_calls_as_tool_parts():
     assert "reasoning-delta" not in types(events)
 
 
-async def test_legacy_flat_tool_parts_are_scoped_by_parent():
+@pytest.mark.parametrize("second_id", ["a", "b"])
+async def test_legacy_flat_tool_parts_are_scoped_by_parent(second_id: str):
     ctx = StreamContext(collect=True)
     handler = agent_tool_stream_handler(ctx, nested_tool_calls=True)
-
-    async def emit(parent: str, event: RunItemStreamEvent) -> None:
-        await handler(
-            {
-                "event": event,
-                "agent": RESEARCHER,
-                "tool_call": fn_call(parent, "research"),
-            }
-        )
-
-    await emit("a", tool_called("inner", "fetch", {}))
-    await emit("b", tool_called("inner", "fetch", {}))
-    await emit("b", tool_output("inner", "B"))
-    await emit("a", tool_output("inner", "A"))
+    first = nested_via(handler, RESEARCHER, fn_call("a", "research"))
+    second = nested_via(handler, RESEARCHER, fn_call(second_id, "research"))
+    await first(tool_called("inner", "fetch", {}))()
+    await second(tool_called("inner", "fetch", {}))()
+    await second(tool_output("inner", "B"))()
+    await first(tool_output("inner", "A"))()
     await ctx.finish()
     events = await collect(ctx)
     assert ctx.record is not None
@@ -1095,6 +1124,53 @@ async def test_abandoning_paused_transcripts_closes_flat_cards_too():
     assert outer.state == inner.state == "output-error"
     assert child_texts(outer.preliminary_output) == ["partial"]
     assert types(await collect(ctx)).count("tool-output-error") == 2
+
+
+async def test_paused_sibling_keeps_its_identity_while_completed_calls_retire():
+    ctx = StreamContext(collect=True)
+    nested = NestedAgentTranscripts(ctx, throttle=0)
+    a = fn_call("a", "research")
+    b = fn_call("b", "research")
+    flat = nested_via(
+        agent_tool_stream_handler(ctx, nested_tool_calls=True), RESEARCHER, a
+    )
+    child = nested_via(nested, RESEARCHER, b)
+    unrelated = nested_via(nested, RESEARCHER, b.model_copy())
+    first = FakeRun(
+        [
+            RawResponsesStreamEvent(
+                data=ResponseCompletedEvent(
+                    response=_response([a, b]),
+                    sequence_number=1,
+                    type="response.completed",
+                )
+            ),
+            flat(message("first", RESEARCHER)),
+            child(text("partial")),
+            unrelated(text("unmatched")),
+            tool_output("a", "done"),
+        ]
+    )
+    first.interruptions = [object()]
+    await consume_agent_stream(first, ctx, nested=nested)  # type: ignore[arg-type]
+    resumed = FakeRun(
+        [
+            flat(message("late", RESEARCHER)),
+            flat(tool_called("late", "fetch", {})),
+            unrelated(text("unmatched after")),
+            child(text(" correct")),
+            tool_output("b", "done"),
+        ]
+    )
+    resumed.new_items = [ToolCallItem(agent=MAIN, raw_item=b)]
+    await consume_agent_stream(resumed, ctx, nested=nested)  # type: ignore[arg-type]
+    await ctx.finish()
+    events = await collect(ctx)
+    assert "unmatched" not in json.dumps(events)
+    assert "late" not in json.dumps(events)
+    assert ctx.record is not None
+    _, card = ctx.record.tool_calls
+    assert child_texts(card.output) == ["partial correct"]
 
 
 async def test_child_first_flat_tool_cannot_claim_parent_id():
@@ -1758,12 +1834,13 @@ async def test_reused_call_id_gets_a_fresh_transcript():
 
     def script(t: NestedAgentTranscripts) -> list[Any]:
         child = nested_via(t, RESEARCHER, parent)
+        next_child = nested_via(t, RESEARCHER, parent.model_copy())
         return [
             tool_called("call_a", "research", {}),
             child(text("first")),
             tool_output("call_a", "1"),
             tool_called("call_a", "research", {}),
-            child(text("second")),
+            next_child(text("second")),
             tool_output("call_a", "2"),
         ]
 
@@ -2314,6 +2391,51 @@ async def test_deeper_agent_cannot_write_into_a_parallel_sibling(identical: bool
     assert "A-only" not in json.dumps(outputs)
     assert ctx.record is not None
     assert child_texts(ctx.record.tool_calls[1].output) == ["B-final"]
+
+
+async def test_custom_tool_error_marker_keeps_identical_successful_result():
+    async def invoke(context: Any, text: str) -> str:
+        if text == "fail":
+            raise ValueError("bad input")
+        return "bad input"
+
+    def turn(items: Any):
+        if "custom_tool_call_output" in str(items):
+            return ["done"], [_out_message("done")]
+        return [], [
+            ResponseCustomToolCall(
+                call_id=key, type="custom_tool_call", name="custom", input=key
+            )
+            for key in ("fail", "success")
+        ]
+
+    original = CustomTool(
+        name="custom",
+        description="Custom",
+        on_invoke_tool=invoke,
+        custom_data_extractor=lambda data: {"other": 1},
+    )
+    model = ScriptedModel(turn)
+    agent = Agent(name="Main", model=model, tools=[with_custom_tool_errors(original)])
+    ctx = StreamContext()
+    run = Runner.run_streamed(agent, "go", run_config=RunConfig(tracing_disabled=True))
+    await ctx.run(lambda ctx: consume_agent_stream(run, ctx))
+    events = await collect(ctx)
+    assert tool_outputs(events, "fail")[0]["errorText"] == "bad input"
+    assert tool_outputs(events, "success")[0]["output"] == "bad input"
+    assert original.on_invoke_tool is invoke
+    results = [
+        i
+        for i in model.inputs[-1]
+        if isinstance(i, dict) and i.get("type") == "custom_tool_call_output"
+    ]
+    assert [i["output"] for i in results] == ["bad input", "bad input"]
+    assert "custom_data" not in str(results)
+    assert all(
+        i.custom_data["other"] == 1
+        for i in run.new_items
+        if isinstance(i, ToolCallOutputItem)
+    )
 
 
 @pytest.mark.parametrize("search_id", ["search", None])
