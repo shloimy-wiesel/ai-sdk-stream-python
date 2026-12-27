@@ -44,8 +44,10 @@ from agents.stream_events import (
 from agents.usage import Usage
 from openai.types.responses import (
     Response,
+    ResponseCodeInterpreterToolCall,
     ResponseCompletedEvent,
     ResponseCreatedEvent,
+    ResponseFileSearchToolCall,
     ResponseFunctionToolCall,
     ResponseFunctionWebSearch,
     ResponseOutputItemDoneEvent,
@@ -483,6 +485,49 @@ async def test_hosted_tool_completed_immediately():
     out = next(e for e in events if e["type"] == "tool-output-available")
     assert start["toolCallId"] == out["toolCallId"] == "ws_1"
     assert out["output"]["status"] == "completed"
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (
+            ResponseFileSearchToolCall(
+                id="fs", type="file_search_call", status="failed", queries=["which fox"]
+            ),
+            {"queries": ["which fox"]},
+        ),
+        (
+            ResponseCodeInterpreterToolCall(
+                id="ci",
+                type="code_interpreter_call",
+                status="failed",
+                container_id="sandbox",
+                code="1+2",
+            ),
+            {"code": "1+2"},
+        ),
+    ],
+)
+async def test_failed_hosted_tools_keep_their_input(raw: Any, expected: dict):
+    event = RunItemStreamEvent(
+        name="tool_called", item=ToolCallItem(agent=MAIN, raw_item=raw)
+    )
+
+    def script(t: NestedAgentTranscripts) -> list[Any]:
+        child = nested_via(t, RESEARCHER, fn_call("p", "research"))
+        return [
+            event,
+            tool_called("p", "research", {}),
+            child(event),
+            tool_output("p", "done"),
+        ]
+
+    events, ctx, _ = await run_nested(script)
+    assert ctx.record is not None
+    assert ctx.record.tool_calls[0].input == expected
+    part = tool_outputs(events, "p")[-1]["output"]["message"]["parts"][-1]
+    assert part["state"] == "output-error"
+    assert part["input"] == expected
 
 
 async def test_reused_child_hosted_tool_id_gets_a_new_part():
@@ -2092,16 +2137,51 @@ async def test_custom_tool_object_uses_sdk_serialization():
     assert types(events)[-1] == "finish"
 
 
-async def test_deeper_agent_cannot_write_into_a_parallel_sibling():
-    ctx = StreamContext()
+async def test_identical_early_callbacks_wait_for_the_originating_call():
+    def script(t: NestedAgentTranscripts) -> list[Any]:
+        parent = fn_call("p", "research")
+        child = nested_via(t, RESEARCHER, parent)
+        deeper = nested_via(t, RESEARCHER, parent.model_copy())
+        return [
+            deeper(text("unrelated")),
+            child(text("correct")),
+            fn_call_done("p", "research"),
+            RawResponsesStreamEvent(
+                data=ResponseCompletedEvent(
+                    response=_response([parent]),
+                    sequence_number=1,
+                    type="response.completed",
+                )
+            ),
+            deeper(text("also unrelated")),
+            tool_output("p", "ok"),
+        ]
+
+    events, _, _ = await run_nested(script)
+    outputs = tool_outputs(events, "p")
+    assert [child_texts(e["output"]) for e in outputs] == [["correct"], ["correct"]]
+
+
+@pytest.mark.parametrize("identical", [True, False])
+async def test_deeper_agent_cannot_write_into_a_parallel_sibling(identical: bool):
+    ctx = StreamContext(collect=True)
     nested = NestedAgentTranscripts(ctx, throttle=0)
+    name = "research" if identical else "deeper"
+
+    def parent_turn(items: Any):
+        deltas, output = _parent_turn(items)
+        if not deltas:
+            output[1].id = None
+        return deltas, output
 
     def research_turn(items: Any):
         if "alpha" not in str(items):
             return ["B-final"], [_out_message("B-final")]
         if "function_call_output" in str(items):
             return ["A-final"], [_out_message("A-final")]
-        return [], [fn_call("call_b", "deeper", {"input": "deep"})]
+        call = fn_call("call_b", name, {"input": "beta" if identical else "deep"})
+        call.id = None
+        return [], [call]
 
     deep = Agent(
         name="Deeper",
@@ -2110,11 +2190,11 @@ async def test_deeper_agent_cannot_write_into_a_parallel_sibling():
     researcher = Agent(
         name="Researcher",
         model=ScriptedModel(research_turn),
-        tools=[deep.as_tool("deeper", "Deep", on_stream=nested.on_stream)],
+        tools=[deep.as_tool(name, "Deep", on_stream=nested.on_stream)],
     )
     parent = Agent(
         name="Main",
-        model=ScriptedModel(_parent_turn),
+        model=ScriptedModel(parent_turn),
         tools=[researcher.as_tool("research", "Research", on_stream=nested.on_stream)],
     )
     run = Runner.run_streamed(parent, "go", run_config=RunConfig(tracing_disabled=True))
@@ -2125,6 +2205,8 @@ async def test_deeper_agent_cannot_write_into_a_parallel_sibling():
     outputs = tool_outputs(events, "call_b")
     assert child_texts(outputs[-1]["output"]) == ["B-final"]
     assert "A-only" not in json.dumps(outputs)
+    assert ctx.record is not None
+    assert child_texts(ctx.record.tool_calls[1].output) == ["B-final"]
 
 
 async def test_real_runner_parallel_subagents_end_to_end():

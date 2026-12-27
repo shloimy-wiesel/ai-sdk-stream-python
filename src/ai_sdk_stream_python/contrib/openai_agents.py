@@ -127,6 +127,14 @@ def _tool_input(raw: Any) -> dict[str, Any]:
         args = _get(raw, "input")
     if args is None:
         args = _dump(_get(raw, "action"))
+    if args is None:
+        # Hosted tools report their input directly on the completed item,
+        # including when the provider failed to produce any results.
+        return {
+            key: value
+            for key in ("queries", "code")
+            if (value := _get(raw, key)) is not None
+        }
     if isinstance(args, dict):
         return args
     if isinstance(args, str) and args:
@@ -544,22 +552,23 @@ async def consume_agent_stream(
                             if provider_id:
                                 handoff_requests[provider_id] = _get(raw, "name")
                             continue
-                        if (
-                            not provider_id
-                            or ctx.has_open_tool_call(
-                                ctx.current_tool_call_id(provider_id)
-                            )
-                            or provider_id in resolved
-                        ):
+                        if not provider_id or provider_id in resolved:
                             continue
-                        handle = await ctx.begin_tool_call(
-                            _get(raw, "name") or "tool",
-                            _tool_input(raw),
-                            tool_call_id=provider_id,
-                        )
-                        tools.pending.add(handle.toolCallId)
+                        if not ctx.has_open_tool_call(
+                            ctx.current_tool_call_id(provider_id)
+                        ):
+                            handle = await ctx.begin_tool_call(
+                                _get(raw, "name") or "tool",
+                                _tool_input(raw),
+                                tool_call_id=provider_id,
+                            )
+                            tools.pending.add(handle.toolCallId)
                         if nested is not None:
-                            nested._parent_started(provider_id, raw)
+                            nested._parent_started(
+                                provider_id,
+                                raw,
+                                completed=dtype == "response.completed",
+                            )
 
             elif event.type == "agent_updated_stream_event":
                 handoffs = _handoff_names(event.new_agent)
@@ -787,20 +796,29 @@ def unwrap_subagent_output(output: Any) -> Any:
 _Part = TypeVar("_Part", bound=MessagePart)
 
 
-@dataclass(frozen=True)
+@dataclass(eq=False)
 class _Origin:
-    """Distinguish a parent invocation from deeper calls reusing its local ID."""
+    """Bind the SDK's actual call object, even for identical function calls."""
 
     call_id: str
-    name: str
-    item_id: str | None
-    arguments: str
+    raw: Any
+    bound: bool = False
 
-    @classmethod
-    def from_call(cls, call_id: str, raw: Any) -> _Origin:
-        return cls(
-            call_id, _get(raw, "name"), _get(raw, "id"), _get(raw, "arguments", "")
+    def same_signature(self, call: Any) -> bool:
+        # Item-done events and restored approvals can carry a separate copy.
+        return all(
+            _get(self.raw, key) == _get(call, key)
+            for key in ("call_id", "name", "id", "arguments")
         )
+
+    def bind(self, call: Any) -> bool:
+        if self.bound:
+            return self.raw is call
+        if not self.same_signature(call):
+            return False
+        self.raw = call
+        self.bound = True
+        return True
 
 
 @dataclass
@@ -1142,8 +1160,8 @@ class NestedAgentTranscripts:
         self._throttle = throttle
         self._include_reasoning = include_reasoning
         self._detect = detect_tool_error or _default_tool_error
-        # Child runs of the current consume_agent_stream, keyed by parent
-        # call id; removed when finalized.
+        # Keep callbacks that raced the parent separate by SDK object identity.
+        self._early: dict[int, _Origin] = {}
         self._runs: dict[_Origin, _ChildRun] = {}
         # Parent tool parts begun and not yet resolved in the current run.
         self._open_calls: dict[str, _Origin] = {}
@@ -1171,8 +1189,12 @@ class NestedAgentTranscripts:
             return
         # A deeper agent can reuse a sibling's call ID. The SDK supplies the
         # originating function call with every callback, including on resume.
-        origin = _Origin.from_call(call_id, call)
-        if call_id in self._open_calls and self._open_calls[call_id] != origin:
+        origin = self._open_calls.get(call_id)
+        if origin is None:
+            origin = self._early.setdefault(
+                id(call), _Origin(call_id, call, bound=True)
+            )
+        elif not origin.bind(call):
             return
         run = self._runs.get(origin)
         if run is None:
@@ -1198,7 +1220,7 @@ class NestedAgentTranscripts:
         return (
             not self._closed
             and run.error is None
-            and self._open_calls.get(run.origin.call_id) == run.origin
+            and self._open_calls.get(run.origin.call_id) is run.origin
             and not self._ctx.is_finished
         )
 
@@ -1261,10 +1283,25 @@ class NestedAgentTranscripts:
         self._end_pause()
         self._closed = False
 
-    def _parent_started(self, call_id: str, raw: Any) -> None:
+    def _parent_started(
+        self, call_id: str, raw: Any, *, completed: bool = False
+    ) -> None:
         if call_id == _FAKE_CALL_ID:
             return
-        origin = _Origin.from_call(call_id, raw)
+        origin = self._open_calls.get(call_id)
+        if origin is not None and (origin.bound or not completed):
+            return
+        # response.completed is the SDK's execution input. Its function call
+        # may be a different instance than response.output_item.done.
+        early = self._early.pop(id(raw), None)
+        if early is None and not completed:
+            candidate = _Origin(call_id, raw)
+            matches = [
+                o for o in self._early.values() if candidate.same_signature(o.raw)
+            ]
+            if len(matches) == 1:
+                early = self._early.pop(id(matches[0].raw))
+        origin = early or _Origin(call_id, raw, bound=completed)
         self._open_calls[call_id] = origin
         run = self._runs.get(origin)
         if run is not None:
@@ -1306,6 +1343,9 @@ class NestedAgentTranscripts:
         self._unregister_pause = unregister
         for run in self._runs.values():
             self._publish(run)
+        # The SDK can reconstruct function call objects when resuming.
+        for origin in self._open_calls.values():
+            origin.bound = False
         self._closed = True
 
     def _end_pause(self) -> None:
@@ -1326,7 +1366,7 @@ class NestedAgentTranscripts:
         writable = not self._ctx.is_finished
         for run in self._runs.values():
             run.cancel_timer()
-            if self._open_calls.get(run.origin.call_id) == run.origin and writable:
+            if self._open_calls.get(run.origin.call_id) is run.origin and writable:
                 self._fail(run, _RENDER_ERROR if run.error else _CANCELLED_ERROR)
             elif run.error is not None:
                 logger.warning(
@@ -1342,6 +1382,7 @@ class NestedAgentTranscripts:
                 if self._ctx.has_open_tool_call(wire_id):
                     self._ctx.fail_tool_call_nowait(wire_id, _CANCELLED_ERROR)
         self._runs.clear()
+        self._early.clear()
         self._open_calls.clear()
 
     def _raise_pending(self) -> None:
@@ -1349,7 +1390,7 @@ class NestedAgentTranscripts:
         for run in self._runs.values():
             if (
                 run.error is not None
-                and self._open_calls.get(run.origin.call_id) == run.origin
+                and self._open_calls.get(run.origin.call_id) is run.origin
             ):
                 raise run.error
 

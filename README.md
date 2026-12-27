@@ -488,8 +488,8 @@ part: `id` is `"subagent_<call_id>"`, and `data` is the envelope plus
 
 - Calls are keyed by the originating `tool_call.call_id`, so parallel calls of
   the same agent stay separate, even when their child item ids collide.
-  The adapter also checks the tool name, item ID and arguments to distinguish
-  deeper calls that reuse a parent ID. Use unique call IDs across runs: SDK
+  The adapter matches the SDK's originating call object to distinguish deeper
+  calls with identical arguments and IDs. Use unique call IDs across runs: SDK
   0.19.1 can reuse a pending approval for an identical call signature.
 - Pass `include_reasoning=False` to `NestedAgentTranscripts` to omit the child's
   reasoning from both the UI and the collected transcript.
