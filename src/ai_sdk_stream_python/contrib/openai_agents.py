@@ -41,13 +41,13 @@ import inspect
 import json
 import logging
 import re
-import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, TypeVar
 
 from pydantic_core import PydanticSerializationError, to_jsonable_python
 
+from .._ids import _make_id
 from ..collect import DataPartRecord
 from ..context import StreamContext
 from ..types import (
@@ -467,6 +467,7 @@ async def consume_agent_stream(
                         await ctx.write_text(delta.text)
                 elif dtype == "response.created":
                     streamed_reasoning.clear()
+                    resolved.clear()
                     reasoning_key = None
                 elif (
                     data.type == "response.output_item.done"
@@ -482,21 +483,23 @@ async def consume_agent_stream(
                         await ctx.write_reasoning(summary)
                 elif dtype in ("response.output_item.done", "response.completed"):
                     for raw in _raw_calls(data, handoffs):
-                        call_id = _call_id(raw)
+                        provider_id = _call_id(raw)
                         if (
-                            not call_id
-                            or ctx.has_open_tool_call(call_id)
-                            or call_id in resolved
+                            not provider_id
+                            or ctx.has_open_tool_call(
+                                ctx.current_tool_call_id(provider_id)
+                            )
+                            or provider_id in resolved
                         ):
                             continue
-                        await ctx.begin_tool_call(
+                        handle = await ctx.begin_tool_call(
                             _get(raw, "name") or "tool",
                             _tool_input(raw),
-                            tool_call_id=call_id,
+                            tool_call_id=provider_id,
                         )
-                        opened_tools.add(call_id)
+                        opened_tools.add(handle.toolCallId)
                         if nested is not None:
-                            nested._parent_started(call_id)
+                            nested._parent_started(provider_id)
 
             elif event.type == "agent_updated_stream_event":
                 handoffs = _handoff_names(event.new_agent)
@@ -505,19 +508,23 @@ async def consume_agent_stream(
             elif event.type == "run_item_stream_event":
                 name, item = event.name, event.item
                 if name == "tool_called":
-                    if not ctx.has_open_tool_call(_call_id(item.raw_item) or ""):
+                    provider_id = _call_id(item.raw_item) or ""
+                    if not ctx.has_open_tool_call(
+                        ctx.current_tool_call_id(provider_id)
+                    ):
                         call_id = await _begin_tool(ctx, item)
                         if not ctx.has_open_tool_call(call_id):  # hosted tool
-                            resolved.add(call_id)
+                            resolved.add(provider_id)
                             continue
-                        resolved.discard(call_id)
+                        resolved.discard(provider_id)
                         opened_tools.add(call_id)
                         if nested is not None:
-                            nested._parent_started(call_id)
+                            nested._parent_started(provider_id)
                 elif name == "tool_output":
-                    call_id = _call_id(item.raw_item)
-                    if not call_id or call_id in resolved:
+                    provider_id = _call_id(item.raw_item)
+                    if not provider_id or provider_id in resolved:
                         continue
+                    call_id = ctx.current_tool_call_id(provider_id)
                     # Approval resumes can supply only the output. The input
                     # is still on this context from the interrupted run.
                     if not ctx.has_open_tool_call(call_id):
@@ -526,7 +533,7 @@ async def consume_agent_stream(
                     if nested is None or not nested._finalize(item, detect):
                         await _resolve_tool(ctx, call_id, _output_result(item, detect))
                     opened_tools.discard(call_id)
-                    resolved.add(call_id)
+                    resolved.add(provider_id)
                 elif name == "reasoning_item_created":
                     raw = item.raw_item
                     if _get(raw, "id") not in streamed_reasoning:
@@ -614,7 +621,6 @@ def agent_tool_stream_handler(
     # Keep provider IDs when unique for compatibility. Separate parallel
     # invocations that use the same local ID, even after the first resolves.
     scoped_ids: dict[tuple[str, str], str] = {}
-    used_ids: set[str] = set()
 
     async def on_stream(payload: AgentToolStreamEvent) -> None:
         if ctx.is_finished:
@@ -628,11 +634,10 @@ def agent_tool_stream_handler(
 
         if name == "tool_called":
             if nested_tool_calls:
-                local_id = _call_id(item.raw_item) or str(uuid.uuid4())
+                local_id = _call_id(item.raw_item) or _make_id()
                 wire_id = local_id
-                if local_id in used_ids or ctx.has_open_tool_call(local_id):
-                    wire_id = str(uuid.uuid4())
-                used_ids.add(wire_id)
+                if ctx.has_open_tool_call(ctx.current_tool_call_id(local_id)):
+                    wire_id = _make_id()
                 scoped_ids[parent, local_id] = await _begin_tool(ctx, item, wire_id)
             else:
                 await _write_note(ctx, f"[{agent_name}] Calling {_tool_name(item)}")
@@ -704,6 +709,7 @@ class _ChildRun:
 
     call_id: str
     agent_name: str
+    wire_id: str = field(init=False)
     message: UIMessage = field(init=False)
     # Child-local ids → part; scoped to this call so ids that repeat across
     # parallel child runs (e.g. two runs that both produce ``msg_1``) are
@@ -721,7 +727,12 @@ class _ChildRun:
     error: BaseException | None = None
 
     def __post_init__(self) -> None:
+        self.wire_id = self.call_id
         self.message = UIMessage(id=f"child_{self.call_id}", role="assistant")
+
+    def bind_card(self, wire_id: str) -> None:
+        self.wire_id = wire_id
+        self.message.id = f"child_{wire_id}"
 
     def cancel_timer(self) -> None:
         if self.timer is not None:
@@ -766,7 +777,7 @@ class _ChildRun:
             self.dirty = True
 
     def add_tool(self, raw: Any, name: str) -> None:
-        tcid = _call_id(raw) or str(uuid.uuid4())
+        tcid = _call_id(raw) or _make_id()
         if tcid in self.tools:
             return
         part = ToolUIPart(
@@ -780,6 +791,13 @@ class _ChildRun:
         result = _hosted_result(raw)
         if result is not None:
             _resolve_part(part, result)
+
+    def resolve_tool(self, item: Any, detect: ToolErrorDetector) -> None:
+        part = self.tools.get(_call_id(item.raw_item) or "")
+        if part is None or part.state != "input-available":
+            return
+        _resolve_part(part, _output_result(item, detect))
+        self.dirty = True
 
     def snapshot(self) -> dict[str, Any]:
         message = self.message.model_dump(mode="json", exclude_none=True)
@@ -957,8 +975,8 @@ class NestedAgentTranscripts:
         if run is None:
             run = self._runs[call_id] = _ChildRun(call_id, agent_name)
             run.handoffs = _handoff_names(payload.get("agent"))
-            if self._ctx.has_open_tool_call(call_id):
-                self._open_calls.add(call_id)
+            if self._ctx.has_open_tool_call(self._ctx.current_tool_call_id(call_id)):
+                self._parent_started(call_id)
         if run.error is not None:
             return
         try:
@@ -1037,14 +1055,10 @@ class NestedAgentTranscripts:
         elif name == "tool_called":
             run.add_tool(raw, _tool_name(item))
         elif name == "tool_output":
-            tcid = _call_id(raw)
-            part = run.tools.get(tcid) if tcid is not None else None
-            if part is not None:
-                _resolve_part(part, _output_result(item, self._detect))
-                run.dirty = True
+            run.resolve_tool(item, self._detect)
         elif name == "handoff_occured":
             tool = run.tools.get(_call_id(raw) or "")
-            if tool is not None:
+            if tool is not None and tool.state == "input-available":
                 _resolve_part(tool, _ToolSuccess(_get(raw, "output")))
             source = getattr(getattr(item, "source_agent", None), "name", None)
             target = getattr(getattr(item, "target_agent", None), "name", None)
@@ -1113,7 +1127,7 @@ class NestedAgentTranscripts:
             return
         run.dirty = False
         run.last_publish = asyncio.get_running_loop().time()
-        self._ctx.publish_tool_snapshot(run.call_id, run.snapshot())
+        self._ctx.publish_tool_snapshot(run.wire_id, run.snapshot())
 
     def _fail(self, run: _ChildRun, error: str) -> None:
         """Resolve *run*'s parent card as failed, keeping its transcript."""
@@ -1127,11 +1141,11 @@ class NestedAgentTranscripts:
             transcript = run.snapshot()
             data_part = DataPartRecord(
                 name=SUBAGENT_TRANSCRIPT_DATA,
-                id=f"subagent_{run.call_id}",
-                data={"toolCallId": run.call_id, **transcript},
+                id=f"subagent_{run.wire_id}",
+                data={"toolCallId": run.wire_id, **transcript},
             )
         ctx.fail_tool_call_nowait(
-            run.call_id, error, partial=transcript, data_part=data_part
+            run.wire_id, error, partial=transcript, data_part=data_part
         )
 
     # ── Parent lifecycle (called by consume_agent_stream) ─────────────────
@@ -1148,6 +1162,7 @@ class NestedAgentTranscripts:
         self._open_calls.add(call_id)
         run = self._runs.get(call_id)
         if run is not None:
+            run.bind_card(self._ctx.current_tool_call_id(call_id))
             self._touch(run, flush=True)
 
     def _finalize(self, item: Any, detect: ToolErrorDetector) -> bool:
@@ -1170,7 +1185,7 @@ class NestedAgentTranscripts:
         run.finish_parts()
         final = run.snapshot()
         final["result"] = result.output
-        self._ctx.publish_tool_snapshot(run.call_id, final, final=True)
+        self._ctx.publish_tool_snapshot(run.wire_id, final, final=True)
         self._open_calls.discard(call_id)
         del self._runs[call_id]
         return True

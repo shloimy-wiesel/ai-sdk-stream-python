@@ -9,7 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -19,7 +19,7 @@ from stream_helpers import collect
 
 pytest.importorskip("agents")
 
-from agents import Agent, MaxTurnsExceeded, RunConfig, Runner
+from agents import Agent, AgentToolStreamEvent, MaxTurnsExceeded, RunConfig, Runner
 from agents.items import (
     HandoffCallItem,
     HandoffOutputItem,
@@ -722,24 +722,21 @@ async def test_nested_as_tool_run_with_on_stream():
     parent_a = fn_call("call_a", "research", {"q": "a"})
     parent_b = fn_call("call_b", "research", {"q": "b"})
 
-    def nested(event: Any, agent: Agent, parent: ResponseFunctionToolCall):
-        async def emit() -> None:
-            await on_stream({"event": event, "agent": agent, "tool_call": parent})
-
-        return emit
+    a = nested_via(on_stream, RESEARCHER, parent_a)
+    b = nested_via(on_stream, HELPER, parent_b)
 
     run = FakeRun(
         [
             agent_updated(MAIN),
             tool_called("call_a", "research", {"q": "a"}),
             tool_called("call_b", "research", {"q": "b"}),
-            nested(agent_updated(RESEARCHER), RESEARCHER, parent_a),
-            nested(text("inner text A"), RESEARCHER, parent_a),
-            nested(tool_called("in_1", "search", {}, RESEARCHER), RESEARCHER, parent_a),
-            nested(text("inner text B"), HELPER, parent_b),
-            nested(tool_output("in_1", "hits", RESEARCHER), RESEARCHER, parent_a),
-            nested(message("found A", RESEARCHER), RESEARCHER, parent_a),
-            nested(message("found B", HELPER), HELPER, parent_b),
+            a(agent_updated(RESEARCHER)),
+            a(text("inner text A")),
+            a(tool_called("in_1", "search", {}, RESEARCHER)),
+            b(text("inner text B")),
+            a(tool_output("in_1", "hits", RESEARCHER)),
+            a(message("found A", RESEARCHER)),
+            b(message("found B", HELPER)),
             tool_output("call_b", "B"),
             tool_output("call_a", "A"),
             text("final answer"),
@@ -850,21 +847,33 @@ async def test_nested_handler_noop_after_finish():
 
 
 def nested_via(
-    transcripts: NestedAgentTranscripts,
+    transcripts: NestedAgentTranscripts
+    | Callable[[AgentToolStreamEvent], Awaitable[None]],
     agent: Agent,
     parent: ResponseFunctionToolCall | None,
 ):
     """Return ``ev -> async callable`` that feeds *ev* to the handler."""
+    handler = (
+        transcripts.on_stream
+        if isinstance(transcripts, NestedAgentTranscripts)
+        else transcripts
+    )
 
     def wrap(event: Any):
         async def emit() -> None:
-            await transcripts.on_stream(
-                {"event": event, "agent": agent, "tool_call": parent}  # type: ignore[typeddict-item]
-            )
+            await handler({"event": event, "agent": agent, "tool_call": parent})
 
         return emit
 
     return wrap
+
+
+def failing_detector(item: Any) -> str | None:
+    raise ValueError("detector exploded")
+
+
+async def wait_for_throttle() -> None:
+    await asyncio.sleep(0.1)
 
 
 def tool_outputs(events: list[dict], call_id: str) -> list[dict]:
@@ -980,6 +989,7 @@ async def test_nested_tools_render_inside_child_transcript():
             child(tool_output("in_1", "hits", RESEARCHER)),
             child(tool_called("in_2", "fetch", {}, RESEARCHER)),
             child(tool_output("in_2", SDK_DEFAULT_TOOL_ERROR, RESEARCHER)),
+            child(tool_output("in_2", "late duplicate", RESEARCHER)),
             tool_output("call_a", "done"),
         ]
 
@@ -1191,16 +1201,13 @@ async def test_throttle_coalesces_deltas_and_flushes_trailing_edge():
     parent = fn_call("call_a", "research")
     child = nested_via(transcripts, RESEARCHER, parent)
 
-    async def pause() -> None:
-        await asyncio.sleep(0.1)
-
     run = FakeRun(
         [
             tool_called("call_a", "research", {}),
             child(text("a")),
             child(text("b")),
             child(text("c")),
-            pause,  # trailing-edge timer fires here
+            wait_for_throttle,  # trailing-edge timer fires here
             tool_output("call_a", "ok"),
         ]
     )
@@ -1229,9 +1236,6 @@ async def test_missing_originating_tool_call_is_dropped():
 
 
 async def test_adapter_failure_surfaces_as_request_error():
-    def boom(item: Any) -> str | None:
-        raise ValueError("detector exploded")
-
     parent = fn_call("call_a", "research")
 
     def script(t: NestedAgentTranscripts) -> list[Any]:
@@ -1243,7 +1247,7 @@ async def test_adapter_failure_surfaces_as_request_error():
             tool_output("call_a", "ok"),
         ]
 
-    events, ctx, _ = await run_nested(script, detect_tool_error=boom)
+    events, ctx, _ = await run_nested(script, detect_tool_error=failing_detector)
     assert events[-1] == {"type": "error", "errorText": "detector exploded"}
     # Never a successful final result — the card is failed, not left running.
     outs = tool_outputs(events, "call_a")
@@ -1412,16 +1416,12 @@ async def test_transcripts_reusable_across_sequential_runs():
 
 
 async def test_throttle_timer_does_not_publish_after_callback_error():
-    def boom(item: Any) -> str | None:
-        raise ValueError("detector exploded")
-
     ctx = StreamContext()
-    transcripts = NestedAgentTranscripts(ctx, throttle=0.05, detect_tool_error=boom)
+    transcripts = NestedAgentTranscripts(
+        ctx, throttle=0.05, detect_tool_error=failing_detector
+    )
     parent = fn_call("call_a", "research")
     child = nested_via(transcripts, RESEARCHER, parent)
-
-    async def pause() -> None:
-        await asyncio.sleep(0.1)
 
     run = FakeRun(
         [
@@ -1430,7 +1430,7 @@ async def test_throttle_timer_does_not_publish_after_callback_error():
             child(text("a")),  # throttled: schedules the trailing-edge timer
             child(text("bc")),
             child(tool_output("in_1", "hits", RESEARCHER)),  # raises
-            pause,
+            wait_for_throttle,
             tool_output("call_a", "ok"),
         ]
     )
@@ -1481,7 +1481,12 @@ async def test_reused_call_id_gets_a_fresh_transcript():
     events, ctx, _ = await run_nested(script)
     assert ctx.record is not None
     assert [c.output["result"] for c in ctx.record.tool_calls] == ["1", "2"]
-    finals = [o for o in tool_outputs(events, "call_a") if o.get("preliminary") is None]
+    ids = [c.tool_call_id for c in ctx.record.tool_calls]
+    assert ids[0] == "call_a" and ids[0] != ids[1]
+    finals = [tool_outputs(events, cid)[-1] for cid in ids]
+    assert [o["output"]["message"]["id"] for o in finals] == [
+        f"child_{cid}" for cid in ids
+    ]
     assert [(child_texts(o["output"]), o["output"]["result"]) for o in finals] == [
         (["first"], "1"),
         (["second"], "2"),
@@ -1518,9 +1523,6 @@ async def test_final_snapshot_owns_mutable_results_and_ignores_duplicate_outputs
 async def test_error_in_unmatched_child_run_does_not_fail_request(caplog):
     """Errors from runs whose parent card never appeared are only logged."""
 
-    def boom(item: Any) -> str | None:
-        raise ValueError("detector exploded")
-
     stray = fn_call("call_grandchild", "search")
 
     def script(t: NestedAgentTranscripts) -> list[Any]:
@@ -1532,7 +1534,9 @@ async def test_error_in_unmatched_child_run_does_not_fail_request(caplog):
         ]
 
     ctx = StreamContext()
-    transcripts = NestedAgentTranscripts(ctx, throttle=0, detect_tool_error=boom)
+    transcripts = NestedAgentTranscripts(
+        ctx, throttle=0, detect_tool_error=failing_detector
+    )
     run = FakeRun(script(transcripts))
 
     async def work(ctx: StreamContext) -> None:

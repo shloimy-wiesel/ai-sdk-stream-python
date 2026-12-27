@@ -149,3 +149,29 @@ async def test_preliminary_allowed_on_streaming_input_part():
     await ctx.write_preliminary_tool_output(h.toolCallId, {"n": 1})
     await ctx.finish()
     assert outputs(await collect(ctx)) == [({"n": 1}, True)]
+
+
+async def test_terminal_outputs_require_open_input_and_never_repeat():
+    ctx = StreamContext(collect=True)
+    with pytest.raises(RuntimeError, match="No open tool call"):
+        await ctx.complete_tool_call("c", "premature")
+    await ctx.begin_tool_call("fetch", {}, tool_call_id="c")
+    await ctx.complete_tool_call("c", "done")
+    with pytest.raises(RuntimeError, match="No open tool call"):
+        await ctx.fail_tool_call("c", "late")
+    await ctx.finish()
+    events = await collect(ctx)
+    assert events[0]["type"] == "start"
+    assert outputs(events) == [("done", None)]
+    assert not any(e["type"] == "tool-output-error" for e in events)
+
+
+async def test_rejected_input_cannot_mutate_finished_record():
+    ctx = StreamContext(collect=True)
+    h = await ctx.start_tool_input("fetch")
+    await ctx.finish()
+    assert ctx.record is not None
+    before = ctx.record.to_dict()
+    with pytest.raises(RuntimeError, match="finished"):
+        await ctx.finish_tool_input(h.toolCallId, "fetch", {"late": True})
+    assert ctx.record.to_dict() == before

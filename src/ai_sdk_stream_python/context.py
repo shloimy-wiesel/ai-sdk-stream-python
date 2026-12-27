@@ -53,7 +53,6 @@ import asyncio
 import copy
 import inspect
 import logging
-import uuid
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -61,6 +60,7 @@ from typing import Any, ClassVar, Generic, TypeVar
 
 from pydantic import BaseModel
 
+from ._ids import _make_id
 from .collect import (
     DataPartRecord,
     FileRecord,
@@ -149,7 +149,7 @@ class StreamContext(Generic[_InfoT]):
         store_exclude: list[str] | None = None,
         tool_calls_in_reasoning: bool = False,
     ) -> None:
-        self._message_id: str = message_id or str(uuid.uuid4())
+        self._message_id: str = message_id or _make_id()
         self._queue: asyncio.Queue[BaseEvent | None] = asyncio.Queue()
         self.store: StateStore = StateStore()
         self._info: _InfoT | None = custom_information
@@ -173,6 +173,7 @@ class StreamContext(Generic[_InfoT]):
         self._finished: bool = False
         # Tool calls whose part exists and has no final output / error yet.
         self._open_tool_calls: dict[str, ToolCallRecord | None] = {}
+        self._tool_ids: dict[str, str] = {}
         self._disconnect_tasks: set[asyncio.Task[Any]] = set()
         self._disconnected = False
 
@@ -215,6 +216,33 @@ class StreamContext(Generic[_InfoT]):
     def has_open_tool_call(self, tool_call_id: str) -> bool:
         """Whether this stream already has an unresolved input for this call."""
         return tool_call_id in self._open_tool_calls
+
+    def current_tool_call_id(self, provider_id: str) -> str:
+        """Resolve the latest UI card for a provider ID, including on resume."""
+        return self._tool_ids.get(provider_id, provider_id)
+
+    def _allocate_tool_id(self, provider_id: str | None) -> str:
+        # AI SDK updates cards in place by wire ID for the entire message.
+        # Preserve provider IDs on first use and disambiguate later calls.
+        if provider_id and self.has_open_tool_call(
+            self.current_tool_call_id(provider_id)
+        ):
+            raise RuntimeError(f"Tool call {provider_id!r} is already open")
+        wire_id = (
+            provider_id
+            if provider_id and provider_id not in self._tool_ids
+            else _make_id()
+        )
+        self._tool_ids[wire_id] = wire_id
+        if provider_id:
+            self._tool_ids[provider_id] = wire_id
+        return wire_id
+
+    def _require_open_tool_call(self, tool_call_id: str) -> None:
+        if self._finished:
+            raise RuntimeError("Cannot write to a finished StreamContext")
+        if not self.has_open_tool_call(tool_call_id):
+            raise RuntimeError(f"No open tool call {tool_call_id!r}")
 
     @property
     def tool_calls_in_reasoning(self) -> bool:
@@ -290,6 +318,8 @@ class StreamContext(Generic[_InfoT]):
     # ── Lifecycle ensure-helpers (async) ──────────────────────────────────────
 
     async def _ensure_started(self) -> None:
+        if self._finished:
+            raise RuntimeError("Cannot write to a finished StreamContext")
         if not self._started:
             self._started = True
             self._queue.put_nowait(
@@ -348,7 +378,7 @@ class StreamContext(Generic[_InfoT]):
             await self._ensure_step_open()
             await self._ensure_reasoning_closed()
             if self._text_id is None:
-                self._text_id = str(uuid.uuid4())
+                self._text_id = _make_id()
                 self._queue.put_nowait(TextStartEvent(id=self._text_id))
             self._queue.put_nowait(TextDeltaEvent(id=self._text_id, delta=stream_delta))
 
@@ -379,7 +409,7 @@ class StreamContext(Generic[_InfoT]):
             await self._ensure_step_open()
             await self._ensure_text_closed()
             if self._reasoning_id is None:
-                self._reasoning_id = str(uuid.uuid4())
+                self._reasoning_id = _make_id()
                 self._queue.put_nowait(ReasoningStartEvent(id=self._reasoning_id))
             self._queue.put_nowait(
                 ReasoningDeltaEvent(id=self._reasoning_id, delta=stream_delta)
@@ -424,7 +454,7 @@ class StreamContext(Generic[_InfoT]):
         await self._ensure_text_closed()
         if not self._tool_calls_in_reasoning:
             await self._ensure_reasoning_closed()
-        tcid = tool_call_id or str(uuid.uuid4())
+        tcid = self._allocate_tool_id(tool_call_id)
         self._queue.put_nowait(ToolInputStartEvent(toolCallId=tcid, toolName=tool_name))
         self._queue.put_nowait(
             ToolInputAvailableEvent(
@@ -456,7 +486,7 @@ class StreamContext(Generic[_InfoT]):
         await self._ensure_text_closed()
         if not self._tool_calls_in_reasoning:
             await self._ensure_reasoning_closed()
-        tcid = tool_call_id or str(uuid.uuid4())
+        tcid = self._allocate_tool_id(tool_call_id)
         self._queue.put_nowait(ToolInputStartEvent(toolCallId=tcid, toolName=tool_name))
         self._track_tool_call(tcid, tool_name, None, collect)
         return ToolCallHandle(toolCallId=tcid, toolName=tool_name)
@@ -479,6 +509,7 @@ class StreamContext(Generic[_InfoT]):
         self, tool_call_id: str, input_text_delta: str
     ) -> None:
         """Emit a ``tool-input-delta`` for an in-progress tool call."""
+        self._require_open_tool_call(tool_call_id)
         self.write_event_to_stream(
             ToolInputDeltaEvent(
                 toolCallId=tool_call_id, inputTextDelta=input_text_delta
@@ -497,16 +528,16 @@ class StreamContext(Generic[_InfoT]):
         Updates the collected :class:`~collect.ToolCallRecord` with the
         final *input* if collection is enabled.
         """
-        tc = self._open_tool_calls.get(tool_call_id)
-        if tc is not None:
-            tc.input = input
-            if tc.state == "input-streaming":
-                tc.state = "input-available"
+        self._require_open_tool_call(tool_call_id)
         self.write_event_to_stream(
             ToolInputAvailableEvent(
                 toolCallId=tool_call_id, toolName=tool_name, input=input
             )
         )
+        tc = self._open_tool_calls[tool_call_id]
+        if tc is not None:
+            tc.input = input
+            tc.state = "input-available"
 
     async def complete_tool_call(self, tool_call_id: str, output: Any) -> None:
         """
@@ -551,12 +582,7 @@ class StreamContext(Generic[_InfoT]):
         Ownership transfers to the context. For mutable buffers use
         ``await write_preliminary_tool_output(...)``, which takes a copy.
         """
-        if not final and not self.has_open_tool_call(tool_call_id):
-            raise RuntimeError(
-                f"No open tool call {tool_call_id!r}: preliminary outputs must "
-                "come after begin_tool_call / start_tool_input and before "
-                "complete_tool_call / fail_tool_call"
-            )
+        self._require_open_tool_call(tool_call_id)
         self.write_event_to_stream(
             ToolOutputAvailableEvent(
                 toolCallId=tool_call_id,
@@ -591,6 +617,7 @@ class StreamContext(Generic[_InfoT]):
         The client clears previous outputs on failure. Supply a persistent data
         part to keep a snapshot visible and ``partial`` for the tool record.
         """
+        self._require_open_tool_call(tool_call_id)
         if data_part is not None:
             self._emit_data(
                 data_part,

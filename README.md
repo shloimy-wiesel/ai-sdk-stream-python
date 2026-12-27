@@ -167,6 +167,11 @@ await ctx.write_source("doc-1", "https://example.com/doc", "My Doc")
 await ctx.finish(finish_reason="stop")
 ```
 
+Use `handle.toolCallId` for all input updates, progress, and the final result.
+The first call keeps its provider ID. Reusing an ID after completion opens a
+new card with a generated ID. Opening the same ID twice concurrently or
+writing a result without an open call raises `RuntimeError`.
+
 ### `new_step()` — when to use it
 
 `new_step()` closes any open text/reasoning part and the current step (`finish-step`), then immediately opens a new step (`start-step`). Use it when you want an explicit step boundary in the stream — for example in a multi-turn agentic flow:
