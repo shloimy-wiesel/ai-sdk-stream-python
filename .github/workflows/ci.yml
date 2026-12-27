@@ -5,6 +5,10 @@ on:
   push:
     branches-ignore: [main, beta, alpha]
   pull_request:
+  # New SDK releases can break the adapter without a change here.
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
 
 jobs:
   test:
@@ -29,3 +33,35 @@ jobs:
 
       - name: Run tests
         run: uv run pytest --tb=short -q
+
+  # uv.lock pins one SDK version; users can install any version from the
+  # minimum in pyproject.toml up to the latest release.
+  agents-sdk:
+    name: Test (openai-agents ${{ matrix.name }})
+    runs-on: ubuntu-latest
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: minimum
+            requirement: openai-agents==0.19.1
+          - name: latest
+            requirement: openai-agents
+
+    steps:
+      - uses: actions/checkout@v6.0.2
+
+      - name: Set up uv + Python
+        uses: astral-sh/setup-uv@v7.6.0
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          uv sync --all-groups
+          uv pip install --upgrade "${{ matrix.requirement }}"
+          uv pip show openai-agents
+
+      - name: Run tests
+        run: uv run --no-sync pytest --tb=short -q
