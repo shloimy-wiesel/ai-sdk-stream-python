@@ -154,9 +154,13 @@ def fn_call_done(
     call_id: str, name: str, args: dict[str, Any] | None = None
 ) -> RawResponsesStreamEvent:
     """The raw item the model emits for a call — before the SDK runs the tool."""
+    return call_item_done(fn_call(call_id, name, args))
+
+
+def call_item_done(call: ResponseFunctionToolCall) -> RawResponsesStreamEvent:
     return RawResponsesStreamEvent(
         data=ResponseOutputItemDoneEvent(
-            item=fn_call(call_id, name, args),
+            item=call,
             output_index=0,
             sequence_number=0,
             type="response.output_item.done",
@@ -726,11 +730,12 @@ async def test_close_before_reading_any_frames():
 async def test_stream_exception_marks_active_parent_and_child_tools_failed():
     ctx = StreamContext(collect=True)
     nested = NestedAgentTranscripts(ctx)
-    child = nested_via(nested, RESEARCHER, fn_call("p", "research"))
+    parent = fn_call("p", "research")
+    child = nested_via(nested, RESEARCHER, parent)
     run = FakeRun(
         [
             fn_call_done("t", "fetch"),
-            fn_call_done("p", "research"),
+            call_item_done(parent),
             child(fn_call_done("t", "search")),
         ],
         raise_exc=ValueError("tool failed"),
@@ -750,9 +755,10 @@ async def test_stream_exception_marks_active_parent_and_child_tools_failed():
 async def test_consumer_disconnect_cancels_idle_run_and_keeps_partial_transcript():
     ctx = StreamContext(collect=True)
     nested = NestedAgentTranscripts(ctx, throttle=60)
-    child = nested_via(nested, RESEARCHER, fn_call("id", "research"))
+    parent = fn_call("id", "research")
+    child = nested_via(nested, RESEARCHER, parent)
     run = FakeRun(
-        [fn_call_done("id", "research"), child(text("first")), child(text(" second"))],
+        [call_item_done(parent), child(text("first")), child(text(" second"))],
         hang=True,
     )
 
@@ -825,9 +831,10 @@ async def test_ctx_aborted_mid_run_cancels_agent_run():
 async def test_abort_keeps_pending_throttled_activity():
     ctx = StreamContext(collect=True)
     nested = NestedAgentTranscripts(ctx, throttle=60)
-    child = nested_via(nested, RESEARCHER, fn_call("p", "research"))
+    parent = fn_call("p", "research")
+    child = nested_via(nested, RESEARCHER, parent)
     run = FakeRun(
-        [fn_call_done("p", "research"), child(text("one")), child(text(" two"))],
+        [call_item_done(parent), child(text("one")), child(text(" two"))],
         hang=True,
     )
     task = await ctx.run(lambda ctx: consume_agent_stream(run, ctx, nested=nested))  # type: ignore[arg-type]
@@ -991,6 +998,26 @@ async def test_run_failure_closes_flat_child_tools(stop: str):
     assert types(events).count("tool-output-error") == 2
     assert ctx.record is not None
     assert all(t.state == "output-error" for t in ctx.record.tool_calls)
+
+
+async def test_flat_callbacks_are_ignored_between_runs():
+    ctx = StreamContext(collect=True)
+    child = nested_via(
+        agent_tool_stream_handler(ctx, nested_tool_calls=True),
+        RESEARCHER,
+        fn_call("same", "research"),
+    )
+    await consume_agent_stream(FakeRun([]), ctx)  # type: ignore[arg-type]
+    await child(tool_called("late", "fetch", {}))()
+    await child(message("late", RESEARCHER))()
+    resumed = FakeRun(
+        [child(tool_called("fresh", "fetch", {})), child(tool_output("fresh", "ok"))]
+    )
+    await consume_agent_stream(resumed, ctx)  # type: ignore[arg-type]
+    await ctx.finish()
+    assert ctx.record is not None
+    assert [t.output for t in ctx.record.tool_calls] == ["ok"]
+    assert "late" not in json.dumps(await collect(ctx))
 
 
 async def test_child_first_flat_tool_cannot_claim_parent_id():
@@ -1306,13 +1333,14 @@ async def test_non_streamed_message_is_added_once():
 
 
 async def test_callback_before_parent_tool_called_is_buffered():
-    parent = fn_call("call_a", "research")
+    called = tool_called("call_a", "research", {})
+    parent = called.item.raw_item
 
     def script(t: NestedAgentTranscripts) -> list[Any]:
         child = nested_via(t, RESEARCHER, parent)
         return [
             child(text("early")),
-            tool_called("call_a", "research", {}),
+            called,
             tool_output("call_a", "ok"),
         ]
 
@@ -2137,14 +2165,15 @@ async def test_custom_tool_object_uses_sdk_serialization():
     assert types(events)[-1] == "finish"
 
 
-async def test_identical_early_callbacks_wait_for_the_originating_call():
+@pytest.mark.parametrize("early", [True, False])
+async def test_identical_early_callbacks_wait_for_the_originating_call(early: bool):
     def script(t: NestedAgentTranscripts) -> list[Any]:
         parent = fn_call("p", "research")
         child = nested_via(t, RESEARCHER, parent)
         deeper = nested_via(t, RESEARCHER, parent.model_copy())
         return [
             deeper(text("unrelated")),
-            child(text("correct")),
+            *([child(text("correct"))] if early else []),
             fn_call_done("p", "research"),
             RawResponsesStreamEvent(
                 data=ResponseCompletedEvent(
@@ -2154,6 +2183,7 @@ async def test_identical_early_callbacks_wait_for_the_originating_call():
                 )
             ),
             deeper(text("also unrelated")),
+            *([] if early else [child(text("correct"))]),
             tool_output("p", "ok"),
         ]
 
@@ -2422,7 +2452,7 @@ async def test_the_sub_agent_transcript_streams_before_its_call_returns():
     child = nested_via(transcripts, RESEARCHER, parent)
     run = FakeRun(
         [
-            fn_call_done("call_a", "research", {"q": "x"}),
+            call_item_done(parent),
             child(text("half ")),
             child(text("an answer")),
             tool_called("call_a", "research", {"q": "x"}),

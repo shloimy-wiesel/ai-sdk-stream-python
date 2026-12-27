@@ -304,6 +304,7 @@ class _AgentTools:
     flat_ids: dict[tuple[str, str], str] = field(default_factory=dict)
     callback_error: Exception | None = None
     unregister_pause: Callable[[], None] | None = None
+    closed: bool = False
 
     def end_pause(self) -> None:
         if self.unregister_pause is not None:
@@ -325,12 +326,14 @@ class _AgentTools:
         self.pending.discard(call_id)
 
     def close(self, ctx: StreamContext[Any]) -> None:
+        self.closed = True
         self.end_pause()
         for call_id in self.pending:
             if not ctx.is_finished and ctx.has_open_tool_call(call_id):
                 ctx.fail_tool_call_nowait(call_id, "Tool run did not complete")
         self.pending.clear()
         self.flat_ids.clear()
+        self.callback_error = None
 
 
 async def _active_tools(ctx: StreamContext[Any]) -> _AgentTools:
@@ -368,15 +371,36 @@ def _handoff_names(agent: Any) -> set[str]:
     }
 
 
-def _raw_calls(data: Any) -> list[Any]:
-    """Some models only send completed items in the final response."""
-    if _get(data, "type") == "response.output_item.done":
-        items = [data.item]
-    elif _get(data, "type") == "response.completed":
-        items = _get(data.response, "output") or []
+@dataclass(frozen=True)
+class _RawUpdate:
+    """Shared interpretation of provider events for both UI scopes."""
+
+    delta: _Delta | None = None
+    new_response: bool = False
+    reasoning: Any = None
+    calls: tuple[Any, ...] = ()
+    completed: bool = False
+    flush: bool = False
+
+
+def _raw_update(data: Any) -> _RawUpdate:
+    kind = _get(data, "type")
+    if kind == "response.created":
+        return _RawUpdate(new_response=True)
+    if kind == "response.output_item.done":
+        item = _get(data, "item")
+        if _get(item, "type") == "reasoning":
+            return _RawUpdate(reasoning=item, flush=True)
+        items = [item]
+    elif kind == "response.completed":
+        items = _get(_get(data, "response"), "output") or []
     else:
-        return []
-    return [raw for raw in items if _get(raw, "type") in _RUN_TOOL_CALL_TYPES]
+        return _RawUpdate(delta=_raw_delta(data))
+    return _RawUpdate(
+        calls=tuple(raw for raw in items if _get(raw, "type") in _RUN_TOOL_CALL_TYPES),
+        completed=kind == "response.completed",
+        flush=True,
+    )
 
 
 async def _write_usage(ctx: StreamContext[Any], result: Any) -> None:
@@ -484,6 +508,7 @@ async def consume_agent_stream(
     reasoning_key: tuple[Any, ...] | None = None
     tools = await _active_tools(ctx)
     tools.end_pause()
+    tools.closed = False
     resolved: set[str] = set()
     handoff_requests: dict[str, str] = {}
     handoffs = _handoff_names(_get(result, "current_agent"))
@@ -512,9 +537,8 @@ async def consume_agent_stream(
                 break
 
             if event.type == "raw_response_event":
-                data = event.data
-                dtype = _get(data, "type")
-                delta = _raw_delta(data)
+                update = _raw_update(event.data)
+                delta = update.delta
                 if delta is not None:
                     if delta.reasoning:
                         streamed_reasoning.add(delta.item_id)
@@ -529,24 +553,23 @@ async def consume_agent_stream(
                         await ctx.write_reasoning(sep + delta.reasoning)
                     if delta.text:
                         await ctx.write_text(delta.text)
-                elif dtype == "response.created":
+                elif update.new_response:
                     streamed_reasoning.clear()
                     resolved.clear()
                     reasoning_key = None
                 elif (
-                    data.type == "response.output_item.done"
-                    and _get(data.item, "type") == "reasoning"
-                    and _get(data.item, "id") not in streamed_reasoning
+                    update.reasoning is not None
+                    and _get(update.reasoning, "id") not in streamed_reasoning
                 ):
                     # The SDK emits ``reasoning_item_created`` only after the
                     # turn's text has streamed, so write the summary here to
                     # keep reasoning ahead of the answer text.
-                    streamed_reasoning.add(_get(data.item, "id"))
-                    summary = _reasoning_summary(data.item)
+                    streamed_reasoning.add(_get(update.reasoning, "id"))
+                    summary = _reasoning_summary(update.reasoning)
                     if summary:
                         await ctx.write_reasoning(summary)
-                elif dtype in ("response.output_item.done", "response.completed"):
-                    for raw in _raw_calls(data):
+                elif update.calls:
+                    for raw in update.calls:
                         provider_id = _call_id(raw)
                         if _get(raw, "name") in handoffs:
                             if provider_id:
@@ -567,7 +590,7 @@ async def consume_agent_stream(
                             nested._parent_started(
                                 provider_id,
                                 raw,
-                                completed=dtype == "response.completed",
+                                provisional=not update.completed,
                             )
 
             elif event.type == "agent_updated_stream_event":
@@ -587,8 +610,10 @@ async def consume_agent_stream(
                             continue
                         resolved.discard(provider_id)
                         tools.pending.add(call_id)
-                        if nested is not None:
-                            nested._parent_started(provider_id, item.raw_item)
+                    if nested is not None:
+                        nested._parent_started(
+                            provider_id, item.raw_item, fallback=True
+                        )
                 elif name == "tool_output":
                     provider_id = _call_id(item.raw_item)
                     if not provider_id or provider_id in resolved:
@@ -667,7 +692,6 @@ async def consume_agent_stream(
                     nested.close()
         if not paused:
             tools.close(ctx)
-            await ctx.store.delete(_ACTIVE_TOOLS)
 
     if not ctx.is_finished and not ctx.is_disconnected:
         await _write_usage(ctx, result)
@@ -715,12 +739,14 @@ def agent_tool_stream_handler(
         event = payload["event"]
         if event.type != "run_item_stream_event":
             return
+        tools = await _active_tools(ctx)
+        if tools.closed or tools.unregister_pause is not None:
+            return
         agent_name = getattr(payload.get("agent"), "name", None) or "agent"
         name, item = event.name, event.item
         parent = _get(payload.get("tool_call"), "call_id") or ""
 
         if nested_tool_calls and name in ("tool_called", "tool_output"):
-            tools = await _active_tools(ctx)
             key = parent, _call_id(item.raw_item) or ""
             try:
                 if name == "tool_called":
@@ -803,6 +829,7 @@ class _Origin:
     call_id: str
     raw: Any
     bound: bool = False
+    provisional: bool = False
 
     def same_signature(self, call: Any) -> bool:
         # Item-done events and restored approvals can carry a separate copy.
@@ -959,27 +986,22 @@ class _ChildRun:
             self.texts[msg_id] = part
 
     def _apply_raw(self, data: Any) -> bool:
-        dtype = _get(data, "type")
-        delta = _raw_delta(data)
-        if delta is not None:
-            self.append(delta)
-        elif dtype == "response.created":
+        update = _raw_update(data)
+        if update.delta is not None:
+            self.append(update.delta)
+        elif update.new_response:
             # Chat Completions reuses item IDs across responses. Keep tool
             # history so each repeated provider ID gets a distinct wire ID.
             self.new_step = True
             self.texts.clear()
             self.reasonings.clear()
             self.reasoning_keys.clear()
-        elif (
-            dtype == "response.output_item.done"
-            and _get(data.item, "type") == "reasoning"
-        ):
-            self._done_reasoning(data.item)
-        elif dtype in ("response.output_item.done", "response.completed"):
-            for raw in _raw_calls(data):
-                if _call_id(raw) and _get(raw, "name") not in self.handoffs:
-                    self.add_tool(raw, _get(raw, "name") or "tool")
-        return dtype in ("response.output_item.done", "response.completed")
+        elif update.reasoning is not None:
+            self._done_reasoning(update.reasoning)
+        for raw in update.calls:
+            if _call_id(raw) and _get(raw, "name") not in self.handoffs:
+                self.add_tool(raw, _get(raw, "name") or "tool")
+        return update.flush
 
     def apply(self, event: Any) -> bool:
         """Accumulate one event and indicate whether to flush immediately."""
@@ -1190,7 +1212,7 @@ class NestedAgentTranscripts:
         # A deeper agent can reuse a sibling's call ID. The SDK supplies the
         # originating function call with every callback, including on resume.
         origin = self._open_calls.get(call_id)
-        if origin is None:
+        if origin is None or (origin.provisional and origin.raw is not call):
             origin = self._early.setdefault(
                 id(call), _Origin(call_id, call, bound=True)
             )
@@ -1284,24 +1306,28 @@ class NestedAgentTranscripts:
         self._closed = False
 
     def _parent_started(
-        self, call_id: str, raw: Any, *, completed: bool = False
+        self,
+        call_id: str,
+        raw: Any,
+        *,
+        provisional: bool = False,
+        fallback: bool = False,
     ) -> None:
         if call_id == _FAKE_CALL_ID:
             return
         origin = self._open_calls.get(call_id)
-        if origin is not None and (origin.bound or not completed):
-            return
+        if origin is not None:
+            if not origin.provisional or provisional:
+                return
+            if origin.raw is raw or origin in self._runs:
+                origin.provisional = False
+                return
         # response.completed is the SDK's execution input. Its function call
         # may be a different instance than response.output_item.done.
-        early = self._early.pop(id(raw), None)
-        if early is None and not completed:
-            candidate = _Origin(call_id, raw)
-            matches = [
-                o for o in self._early.values() if candidate.same_signature(o.raw)
-            ]
-            if len(matches) == 1:
-                early = self._early.pop(id(matches[0].raw))
-        origin = early or _Origin(call_id, raw, bound=completed)
+        origin = self._early.pop(id(raw), None) or _Origin(
+            call_id, raw, bound=not fallback
+        )
+        origin.provisional = provisional
         self._open_calls[call_id] = origin
         run = self._runs.get(origin)
         if run is not None:
