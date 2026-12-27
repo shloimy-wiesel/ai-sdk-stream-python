@@ -485,6 +485,24 @@ async def test_hosted_tool_completed_immediately():
     assert out["output"]["status"] == "completed"
 
 
+async def test_reused_child_hosted_tool_id_gets_a_new_part():
+    def script(t: NestedAgentTranscripts) -> list[Any]:
+        child = nested_via(t, RESEARCHER, fn_call("p", "research"))
+        return [
+            tool_called("p", "research", {}),
+            child(web_search("completed")),
+            child(web_search("failed")),
+            tool_output("p", "ok"),
+        ]
+
+    events, _, _ = await run_nested(script)
+    parts = tool_outputs(events, "p")[-1]["output"]["message"]["parts"]
+    first, second = [part for part in parts if part["type"] == "dynamic-tool"]
+    assert first["toolCallId"] == "ws_1" != second["toolCallId"]
+    assert first["state"] == "output-available"
+    assert second["state"] == "output-error"
+
+
 async def test_hosted_failure_and_null_child_success():
     def script(t: NestedAgentTranscripts) -> list[Any]:
         child = nested_via(t, RESEARCHER, fn_call("p", "research"))
@@ -730,6 +748,32 @@ async def test_ctx_aborted_mid_run_cancels_agent_run():
     assert events[-1]["type"] == "abort"
 
 
+async def test_abort_keeps_pending_throttled_activity():
+    ctx = StreamContext(collect=True)
+    nested = NestedAgentTranscripts(ctx, throttle=60)
+    child = nested_via(nested, RESEARCHER, fn_call("p", "research"))
+    run = FakeRun(
+        [fn_call_done("p", "research"), child(text("one")), child(text(" two"))],
+        hang=True,
+    )
+    task = await ctx.run(lambda ctx: consume_agent_stream(run, ctx, nested=nested))  # type: ignore[arg-type]
+    await run.yielded.wait()
+    await ctx.abort()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert run.cancelled
+    events = await collect(ctx)
+    assert types(events)[-3:] == [
+        "data-subagent-transcript",
+        "tool-output-error",
+        "abort",
+    ]
+    assert ctx.record is not None
+    card = ctx.record.tool_calls[0]
+    assert card.state == "output-error"
+    assert child_texts(card.preliminary_output) == ["one two"]
+
+
 async def test_nested_as_tool_run_with_on_stream():
     """Two sub-agents run in parallel as tools; their activity becomes
     reasoning notes and never leaks into the top-level text part."""
@@ -845,6 +889,27 @@ async def test_legacy_flat_tool_parts_are_scoped_by_parent():
     assert a.tool_call_id != b.tool_call_id
     assert (a.output, b.output) == ("A", "B")
     assert tool_outputs(events, b.tool_call_id)[0]["output"] == "B"
+
+
+async def test_run_failure_closes_flat_child_tools():
+    ctx = StreamContext(collect=True)
+    handler = agent_tool_stream_handler(ctx, nested_tool_calls=True)
+    child = nested_via(handler, RESEARCHER, fn_call("parent", "research"))
+    run = FakeRun(
+        [
+            tool_called("parent", "research", {}),
+            child(tool_called("inner", "fetch", {})),
+        ],
+        raise_exc=RuntimeError("stopped"),
+    )
+    await ctx.run(lambda ctx: consume_agent_stream(run, ctx))  # type: ignore[arg-type]
+    events = await collect(ctx)
+    assert {e["toolCallId"] for e in events if e["type"] == "tool-output-error"} == {
+        "parent",
+        "inner",
+    }
+    assert ctx.record is not None
+    assert all(t.state == "output-error" for t in ctx.record.tool_calls)
 
 
 async def test_nested_handler_noop_after_finish():
@@ -1772,6 +1837,31 @@ async def test_approval_resume_uses_the_original_card():
         assert outputs[0]["preliminary"]
         assert outputs[-1]["output"]["result"] == f"{tag}-one {tag}-two"
         assert sum(not event.get("preliminary") for event in outputs) == 1
+
+
+async def test_approved_tool_raising_closes_original_card():
+    @function_tool(needs_approval=True, failure_error_function=None)
+    def fetch() -> str:
+        raise ValueError("fetch failed")
+
+    model = ScriptedModel(lambda _: ([], [fn_call("fetch_id", "fetch")]))
+    parent = Agent(name="Main", model=model, tools=[fetch])
+    ctx = StreamContext(collect=True)
+    config = RunConfig(tracing_disabled=True)
+
+    async def work(ctx: StreamContext) -> None:
+        run = Runner.run_streamed(parent, "go", run_config=config)
+        await consume_agent_stream(run, ctx)
+        state = run.to_state()
+        state.approve(run.interruptions[0])
+        resumed = Runner.run_streamed(parent, state, run_config=config)
+        await consume_agent_stream(resumed, ctx)
+
+    await ctx.run(work)
+    events = await collect(ctx)
+    assert types(events)[-2:] == ["tool-output-error", "error"]
+    assert ctx.record is not None
+    assert ctx.record.tool_calls[0].state == "output-error"
 
 
 async def test_child_approval_preserves_active_transcript():

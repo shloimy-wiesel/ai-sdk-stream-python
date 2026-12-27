@@ -430,7 +430,9 @@ async def consume_agent_stream(
     handoffs = _handoff_names(_get(result, "current_agent"))
     failed = False
 
-    unregister = ctx.cancel_on_disconnect()
+    unregister = ctx.cancel_on_disconnect(
+        nested.close if nested is not None and nested._ctx is ctx else None
+    )
     try:
         if nested is not None:
             nested._open(ctx)
@@ -716,6 +718,8 @@ class _ChildRun:
 
     call_id: str
     agent_name: str
+    include_reasoning: bool
+    detect: ToolErrorDetector
     wire_id: str = field(init=False)
     message: UIMessage = field(init=False)
     # Child-local ids → part; scoped to this call so ids that repeat across
@@ -761,9 +765,9 @@ class _ChildRun:
         self.dirty = True
         return part
 
-    def append(self, delta: _Delta, *, include_reasoning: bool) -> None:
+    def append(self, delta: _Delta) -> None:
         item_id = delta.item_id
-        if include_reasoning and delta.reasoning:
+        if self.include_reasoning and delta.reasoning:
             reasoning = self.reasonings.get(item_id)
             if reasoning is None:
                 reasoning = self.reasonings[item_id] = self.add(
@@ -785,12 +789,13 @@ class _ChildRun:
 
     def add_tool(self, raw: Any, name: str) -> None:
         tcid = _call_id(raw) or _make_id()
-        if tcid in self.tools:
+        previous = self.tools.get(tcid)
+        if previous is not None and previous.state == "input-available":
             return
         part = ToolUIPart(
             type="dynamic-tool",
             toolName=name,
-            toolCallId=tcid,
+            toolCallId=tcid if previous is None else _make_id(),
             state="input-available",
             input=_tool_input(raw),
         )
@@ -799,12 +804,104 @@ class _ChildRun:
         if result is not None:
             _resolve_part(part, result)
 
-    def resolve_tool(self, item: Any, detect: ToolErrorDetector) -> None:
+    def resolve_tool(self, item: Any) -> None:
         part = self.tools.get(_call_id(item.raw_item) or "")
         if part is None or part.state != "input-available":
             return
-        _resolve_part(part, _output_result(item, detect))
+        _resolve_part(part, _output_result(item, self.detect))
         self.dirty = True
+
+    def _done_reasoning(self, raw: Any) -> None:
+        if not self.include_reasoning:
+            return
+        item_id = _get(raw, "id")
+        part = self.reasonings.get(item_id)
+        if part is not None:
+            if part.state != "done":
+                part.state = "done"
+                self.dirty = True
+        elif summary := _reasoning_summary(raw):
+            self.reasonings[item_id] = self.add(
+                ReasoningUIPart(text=summary, state="done")
+            )
+
+    def _done_message(self, raw: Any) -> None:
+        msg_id = _get(raw, "id")
+        text = _message_text(raw)
+        part = self.texts.get(msg_id) if msg_id is not None else None
+        if part is None:
+            # Some providers use different IDs for deltas and completed items.
+            part = next(
+                (
+                    p
+                    for p in self.texts.values()
+                    if p.state == "streaming" and p.text == text
+                ),
+                None,
+            )
+        if part is not None:
+            if part.state != "done" or (text and text != part.text):
+                part.text = text or part.text
+                part.state = "done"
+                self.dirty = True
+        elif text:
+            part = self.add(TextUIPart(text=text, state="done"))
+        if msg_id is not None and part is not None:
+            self.texts[msg_id] = part
+
+    def _apply_raw(self, data: Any) -> bool:
+        dtype = _get(data, "type")
+        delta = _raw_delta(data)
+        if delta is not None:
+            self.append(delta)
+        elif dtype == "response.created":
+            # Chat Completions reuses item IDs across responses. Keep tool
+            # history so each repeated provider ID gets a distinct wire ID.
+            self.new_step = True
+            self.texts.clear()
+            self.reasonings.clear()
+            self.reasoning_keys.clear()
+        elif (
+            dtype == "response.output_item.done"
+            and _get(data.item, "type") == "reasoning"
+        ):
+            self._done_reasoning(data.item)
+        elif dtype in ("response.output_item.done", "response.completed"):
+            for raw in _raw_calls(data):
+                if _call_id(raw) and _get(raw, "name") not in self.handoffs:
+                    self.add_tool(raw, _get(raw, "name") or "tool")
+        return dtype in ("response.output_item.done", "response.completed")
+
+    def apply(self, event: Any) -> bool:
+        """Accumulate one event and indicate whether to flush immediately."""
+        if event.type == "raw_response_event":
+            return self._apply_raw(event.data)
+        if event.type == "agent_updated_stream_event":
+            self.handoffs = _handoff_names(event.new_agent)
+            self.new_step = True
+            return False
+        if event.type != "run_item_stream_event":
+            return False
+        name, item = event.name, event.item
+        raw = getattr(item, "raw_item", None)
+        if name == "message_output_created":
+            self._done_message(raw)
+        elif name == "reasoning_item_created":
+            self._done_reasoning(raw)
+        elif name == "tool_called":
+            self.add_tool(raw, _tool_name(item))
+        elif name == "tool_output":
+            self.resolve_tool(item)
+        elif name == "handoff_occured":
+            tool = self.tools.get(_call_id(raw) or "")
+            if tool is not None and tool.state == "input-available":
+                _resolve_part(tool, _ToolSuccess(_get(raw, "output")))
+            source = getattr(getattr(item, "source_agent", None), "name", None)
+            target = getattr(getattr(item, "target_agent", None), "name", None)
+            self.add(
+                DataUIPart(type="data-handoff", data={"from": source, "to": target})
+            )
+        return True
 
     def snapshot(self) -> dict[str, Any]:
         message = self.message.model_dump(mode="json", exclude_none=True)
@@ -980,120 +1077,21 @@ class NestedAgentTranscripts:
             return
         run = self._runs.get(call_id)
         if run is None:
-            run = self._runs[call_id] = _ChildRun(call_id, agent_name)
+            run = self._runs[call_id] = _ChildRun(
+                call_id, agent_name, self._include_reasoning, self._detect
+            )
             run.handoffs = _handoff_names(payload.get("agent"))
             if self._ctx.has_open_tool_call(self._ctx.current_tool_call_id(call_id)):
                 self._parent_started(call_id)
         if run.error is not None:
             return
         try:
-            flush = self._apply(run, payload["event"])
+            flush = run.apply(payload["event"])
             self._touch(run, flush=flush)
         except Exception as exc:
             logger.exception("Failed to render nested agent event")
             run.error = exc
             run.cancel_timer()
-
-    # ── Accumulation ──────────────────────────────────────────────────────
-
-    def _done_reasoning(self, run: _ChildRun, item_id: Any, summary: str) -> None:
-        part = run.reasonings.get(item_id)
-        if part is not None and part.state != "done":
-            part.state = "done"
-            run.dirty = True
-        elif part is None and self._include_reasoning and summary:
-            run.reasonings[item_id] = run.add(
-                ReasoningUIPart(text=summary, state="done")
-            )
-
-    def _apply(self, run: _ChildRun, event: Any) -> bool:
-        """Fold *event* into *run*; return ``True`` to publish without throttle.
-
-        Sets ``run.dirty`` only when the transcript actually changed.
-        """
-        etype = event.type
-        if etype == "raw_response_event":
-            data = event.data
-            dtype = _get(data, "type")
-            delta = _raw_delta(data)
-            if delta is not None:
-                run.append(delta, include_reasoning=self._include_reasoning)
-            else:
-                self._apply_raw(run, data)
-            return dtype in ("response.output_item.done", "response.completed")
-
-        if etype == "agent_updated_stream_event":
-            run.handoffs = _handoff_names(event.new_agent)
-            run.new_step = True
-            return False
-
-        if etype != "run_item_stream_event":
-            return False
-
-        name, item = event.name, event.item
-        raw = getattr(item, "raw_item", None)
-        if name == "message_output_created":
-            msg_id = _get(raw, "id")
-            text = _message_text(raw)
-            part = run.texts.get(msg_id) if msg_id is not None else None
-            if part is None:
-                # Streamed under a different item id: match by content.
-                part = next(
-                    (
-                        p
-                        for p in run.texts.values()
-                        if p.state == "streaming" and p.text == text
-                    ),
-                    None,
-                )
-            if part is not None:
-                # Already streamed as deltas: the completed item is
-                # authoritative, but never duplicated.
-                if part.state != "done" or (text and text != part.text):
-                    part.text = text or part.text
-                    part.state = "done"
-                    run.dirty = True
-            elif text:
-                part = run.add(TextUIPart(text=text, state="done"))
-            if msg_id is not None and part is not None:
-                run.texts[msg_id] = part
-        elif name == "reasoning_item_created":
-            self._done_reasoning(run, _get(raw, "id"), _reasoning_summary(raw))
-        elif name == "tool_called":
-            run.add_tool(raw, _tool_name(item))
-        elif name == "tool_output":
-            run.resolve_tool(item, self._detect)
-        elif name == "handoff_occured":
-            tool = run.tools.get(_call_id(raw) or "")
-            if tool is not None and tool.state == "input-available":
-                _resolve_part(tool, _ToolSuccess(_get(raw, "output")))
-            source = getattr(getattr(item, "source_agent", None), "name", None)
-            target = getattr(getattr(item, "target_agent", None), "name", None)
-            run.add(
-                DataUIPart(type="data-handoff", data={"from": source, "to": target}),
-            )
-        return True
-
-    def _apply_raw(self, run: _ChildRun, data: Any) -> None:
-        dtype = _get(data, "type")
-        if dtype == "response.created":
-            # Item ids are only unique within one model response (Chat
-            # Completions models reuse a fake id for every item).
-            run.new_step = True
-            run.texts.clear()
-            run.reasonings.clear()
-            run.reasoning_keys.clear()
-        elif (
-            dtype == "response.output_item.done"
-            and _get(data.item, "type") == "reasoning"
-        ):
-            self._done_reasoning(
-                run, _get(data.item, "id"), _reasoning_summary(data.item)
-            )
-        elif dtype in ("response.output_item.done", "response.completed"):
-            for raw in _raw_calls(data):
-                if _call_id(raw) and _get(raw, "name") not in run.handoffs:
-                    run.add_tool(raw, _get(raw, "name") or "tool")
 
     # ── Publishing ────────────────────────────────────────────────────────
 
@@ -1227,6 +1225,13 @@ class NestedAgentTranscripts:
                     run.call_id,
                     run.error,
                 )
+        # A run can stop at an approval gate before the first child callback.
+        # Explicitly abandoning that run must also close those empty cards.
+        if writable:
+            for provider_id in self._open_calls:
+                wire_id = self._ctx.current_tool_call_id(provider_id)
+                if self._ctx.has_open_tool_call(wire_id):
+                    self._ctx.fail_tool_call_nowait(wire_id, _CANCELLED_ERROR)
         self._runs.clear()
         self._open_calls.clear()
 

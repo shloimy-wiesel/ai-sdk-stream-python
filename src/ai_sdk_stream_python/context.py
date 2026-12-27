@@ -59,6 +59,7 @@ from datetime import datetime, timezone
 from typing import Any, ClassVar, Generic, TypeVar
 
 from pydantic import BaseModel
+from pydantic_core import to_jsonable_python
 
 from ._ids import _make_id
 from .collect import (
@@ -195,7 +196,7 @@ class StreamContext(Generic[_InfoT]):
         # Tool calls whose part exists and has no final output / error yet.
         self._open_tool_calls: dict[str, ToolCallRecord | None] = {}
         self._tool_ids: dict[str, str] = {}
-        self._disconnect_tasks: set[asyncio.Task[Any]] = set()
+        self._disconnect_tasks: dict[asyncio.Task[Any], Callable[[], None] | None] = {}
         self._disconnected = False
 
         # Collection — auto-enabled when on_finish is provided
@@ -479,19 +480,11 @@ class StreamContext(Generic[_InfoT]):
         matching record exists.  Passing ``collect=True`` when the context
         was created with ``collect=False`` raises ``RuntimeError``.
         """
-        await self._ensure_step_open()
-        await self._ensure_text_closed()
-        if not self._tool_calls_in_reasoning:
-            await self._ensure_reasoning_closed()
-        tcid = self._allocate_tool_id(tool_call_id)
-        self._queue.put_nowait(ToolInputStartEvent(toolCallId=tcid, toolName=tool_name))
-        self._queue.put_nowait(
-            ToolInputAvailableEvent(
-                toolCallId=tcid, toolName=tool_name, input=tool_input
-            )
+        handle = await self.start_tool_input(
+            tool_name, tool_call_id=tool_call_id, collect=collect
         )
-        self._track_tool_call(tcid, tool_name, tool_input, collect)
-        return ToolCallHandle(toolCallId=tcid, toolName=tool_name)
+        await self.finish_tool_input(handle.toolCallId, tool_name, tool_input)
+        return handle
 
     async def start_tool_input(
         self,
@@ -511,28 +504,24 @@ class StreamContext(Generic[_InfoT]):
         recording it in ``ctx.record``.  Passing ``collect=True`` when the
         context was created with ``collect=False`` raises ``RuntimeError``.
         """
+        should_collect = self._should_collect(collect)
         await self._ensure_step_open()
         await self._ensure_text_closed()
         if not self._tool_calls_in_reasoning:
             await self._ensure_reasoning_closed()
         tcid = self._allocate_tool_id(tool_call_id)
         self._queue.put_nowait(ToolInputStartEvent(toolCallId=tcid, toolName=tool_name))
-        self._track_tool_call(tcid, tool_name, None, collect)
-        return ToolCallHandle(toolCallId=tcid, toolName=tool_name)
-
-    def _track_tool_call(
-        self, call_id: str, name: str, args: dict[str, Any] | None, collect: bool | None
-    ) -> None:
         record = None
-        if self._should_collect(collect) and self._record is not None:
+        if should_collect and self._record is not None:
             record = ToolCallRecord(
-                tool_call_id=call_id,
-                tool_name=name,
-                input={} if args is None else args,
-                state="input-streaming" if args is None else "input-available",
+                tool_call_id=tcid,
+                tool_name=tool_name,
+                input={},
+                state="input-streaming",
             )
             self._record.tool_calls.append(record)
-        self._open_tool_calls[call_id] = record
+        self._open_tool_calls[tcid] = record
+        return ToolCallHandle(toolCallId=tcid, toolName=tool_name)
 
     async def stream_tool_input_delta(
         self, tool_call_id: str, input_text_delta: str
@@ -575,7 +564,16 @@ class StreamContext(Generic[_InfoT]):
         When collecting, any earlier preliminary snapshot is dropped from the
         record: the final output supersedes it.
         """
-        self.publish_tool_snapshot(tool_call_id, copy.deepcopy(output), final=True)
+        self.publish_tool_snapshot(tool_call_id, self._snapshot(output), final=True)
+
+    @staticmethod
+    def _snapshot(output: Any) -> Any:
+        try:
+            return copy.deepcopy(output)
+        except (TypeError, ValueError):
+            # A serializable model may have non-copyable private attributes
+            # (for example a lock). Only its wire representation is needed.
+            return to_jsonable_python(output)
 
     async def write_preliminary_tool_output(
         self, tool_call_id: str, output: Any
@@ -601,7 +599,7 @@ class StreamContext(Generic[_InfoT]):
 
         The snapshot is copied before queuing so the caller may keep updating it.
         """
-        self.publish_tool_snapshot(tool_call_id, copy.deepcopy(output))
+        self.publish_tool_snapshot(tool_call_id, self._snapshot(output))
 
     def publish_tool_snapshot(
         self, tool_call_id: str, output: Any, *, final: bool = False
@@ -855,18 +853,40 @@ class StreamContext(Generic[_InfoT]):
         """
         if self._finished:
             return
+        self._stop_producers()
         self._finished = True
         self._queue.put_nowait(AbortEvent(reason=reason))
         self._queue.put_nowait(None)
-        self._cancel_disconnected_tasks()
 
-    def cancel_on_disconnect(self) -> Callable[[], None]:
-        """Register the current producer task. Call the returned cleanup in finally."""
+    def cancel_on_disconnect(
+        self, before_stop: Callable[[], None] | None = None
+    ) -> Callable[[], None]:
+        """Register the producer and its synchronous abort/error cleanup.
+
+        Call the returned unregister function in the producer's finally block.
+        """
         task = asyncio.current_task()
         if task is None:
             raise RuntimeError("cancel_on_disconnect requires an asyncio task")
-        self._disconnect_tasks.add(task)
-        return lambda: self._disconnect_tasks.discard(task)
+        self._disconnect_tasks[task] = before_stop
+
+        def unregister() -> None:
+            self._disconnect_tasks.pop(task, None)
+
+        return unregister
+
+    def _stop_producers(self) -> None:
+        # A terminal event makes further writes illegal. Give adapters a
+        # chance to retain their last buffered snapshot before closing cards.
+        for cleanup in tuple(self._disconnect_tasks.values()):
+            if cleanup is not None:
+                try:
+                    cleanup()
+                except Exception:
+                    logger.exception("Producer cleanup failed")
+        for call_id in list(self._open_tool_calls):
+            self.fail_tool_call_nowait(call_id, "Tool run did not complete")
+        self._cancel_disconnected_tasks()
 
     def _cancel_disconnected_tasks(self) -> None:
         # An adapter may be blocked waiting for the next provider event.
@@ -884,6 +904,7 @@ class StreamContext(Generic[_InfoT]):
         if self._finished:
             return
         await self._ensure_started()
+        self._stop_producers()
         self._finished = True
         self._queue.put_nowait(ErrorEvent(errorText=error_text))
         self._queue.put_nowait(None)

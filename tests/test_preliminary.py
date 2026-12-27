@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+from threading import Lock
+
 import pytest
+from pydantic import BaseModel, PrivateAttr
 from stream_helpers import collect
 
 from ai_sdk_stream_python import StreamContext
@@ -189,3 +192,30 @@ async def test_rejected_input_cannot_mutate_finished_record():
     with pytest.raises(RuntimeError, match="finished"):
         await ctx.finish_tool_input(h.toolCallId, "fetch", {"late": True})
     assert ctx.record.to_dict() == before
+
+
+async def test_invalid_collection_does_not_open_or_reserve_a_card():
+    ctx = StreamContext()
+    with pytest.raises(RuntimeError, match="collect"):
+        await ctx.begin_tool_call("fetch", {}, tool_call_id="c", collect=True)
+    handle = await ctx.start_tool_input("fetch", tool_call_id="c")
+    assert handle.toolCallId == "c"
+    await ctx.finish()
+    events = await collect(ctx)
+    assert [e["type"] for e in events if "toolCallId" in e] == ["tool-input-start"]
+
+
+async def test_serializable_result_with_a_private_lock():
+    class Output(BaseModel):
+        value: str
+        _lock = PrivateAttr(default_factory=Lock)
+
+    ctx = StreamContext(collect=True)
+    handle = await ctx.begin_tool_call("fetch", {})
+    result = Output(value="original")
+    await ctx.complete_tool_call(handle.toolCallId, result)
+    result.value = "changed"
+    await ctx.finish()
+    assert outputs(await collect(ctx)) == [({"value": "original"}, None)]
+    assert ctx.record is not None
+    assert ctx.record.tool_calls[0].output == {"value": "original"}
