@@ -15,6 +15,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from stream_helpers import collect
 
 pytest.importorskip("agents")
 
@@ -83,14 +84,16 @@ def text(delta: str, item_id: str = "msg_1") -> RawResponsesStreamEvent:
     )
 
 
-def reasoning(delta: str, item_id: str = "rs_1") -> RawResponsesStreamEvent:
+def reasoning(
+    delta: str, item_id: str = "rs_1", *, summary_index: int = 0
+) -> RawResponsesStreamEvent:
     return RawResponsesStreamEvent(
         data=ResponseReasoningSummaryTextDeltaEvent(
             delta=delta,
             item_id=item_id,
             output_index=0,
             sequence_number=0,
-            summary_index=0,
+            summary_index=summary_index,
             type="response.reasoning_summary_text.delta",
         )
     )
@@ -269,16 +272,6 @@ class FakeRun:
         if self.hang:
             await asyncio.Event().wait()
         self.is_complete = True
-
-
-async def collect(ctx: StreamContext) -> list[dict]:
-    events = []
-    async for raw in ctx.stream():
-        body = raw.strip().removeprefix("data: ")
-        if body == "[DONE]":
-            break
-        events.append(json.loads(body))
-    return events
 
 
 async def run_agent(run: FakeRun, **kwargs: Any) -> tuple[list[dict], StreamContext]:
@@ -461,24 +454,47 @@ async def test_sdk_failure_strings_preserve_nested_activity(failure: str):
     assert child_texts(ctx.record.tool_calls[0].preliminary_output) == ["partial"]
 
 
-async def test_hosted_tool_completed_immediately():
-    web = RunItemStreamEvent(
+def web_search(status: str) -> RunItemStreamEvent:
+    return RunItemStreamEvent(
         name="tool_called",
         item=ToolCallItem(
             agent=MAIN,
             raw_item=ResponseFunctionWebSearch(
                 id="ws_1",
                 action=ActionSearch(type="search", query="news"),
-                status="completed",
+                status=status,
                 type="web_search_call",
             ),
         ),
     )
-    events, _ = await run_agent(FakeRun([web]))
+
+
+async def test_hosted_tool_completed_immediately():
+    events, _ = await run_agent(FakeRun([web_search("completed")]))
     start = next(e for e in events if e["type"] == "tool-input-start")
     out = next(e for e in events if e["type"] == "tool-output-available")
     assert start["toolCallId"] == out["toolCallId"] == "ws_1"
     assert out["output"]["status"] == "completed"
+
+
+async def test_hosted_failure_and_null_child_success():
+    def script(t: NestedAgentTranscripts) -> list[Any]:
+        child = nested_via(t, RESEARCHER, fn_call("p", "research"))
+        return [
+            web_search("failed"),
+            tool_called("p", "research", {}),
+            child(web_search("failed")),
+            child(tool_called("inner", "fetch", {})),
+            child(tool_output("inner", None)),
+            tool_output("p", "ok"),
+        ]
+
+    events, _, _ = await run_nested(script)
+    assert tool_outputs(events, "ws_1")[0]["type"] == "tool-output-error"
+    parts = tool_outputs(events, "p")[-1]["output"]["message"]["parts"]
+    assert parts[1]["state"] == "output-error"
+    assert parts[2]["state"] == "output-available"
+    assert parts[2]["output"] is None
 
 
 async def test_handoff_note_and_new_step():
@@ -577,6 +593,50 @@ async def test_cancellation_mid_run_cancels_agent_run():
     with pytest.raises(asyncio.CancelledError):
         await task
     assert run.cancelled
+
+
+async def test_disconnect_before_adapter_registration():
+    ctx = StreamContext(collect=True)
+    ready = asyncio.Event()
+    run = FakeRun([text("late")], hang=True)
+
+    async def work(ctx: StreamContext) -> None:
+        await ctx.write_text("loading")
+        await ready.wait()
+        await consume_agent_stream(run, ctx)  # type: ignore[arg-type]
+
+    task = await ctx.run(work)
+    stream = ctx.stream()
+    await anext(stream)
+    await stream.aclose()
+    ready.set()
+    await asyncio.wait_for(task, 1)
+    assert run.cancelled
+    assert ctx.record is not None and ctx.record.text == "loading"
+
+
+async def test_stream_exception_marks_active_parent_and_child_tools_failed():
+    ctx = StreamContext(collect=True)
+    nested = NestedAgentTranscripts(ctx)
+    child = nested_via(nested, RESEARCHER, fn_call("p", "research"))
+    run = FakeRun(
+        [
+            fn_call_done("t", "fetch"),
+            fn_call_done("p", "research"),
+            child(fn_call_done("t", "search")),
+        ],
+        raise_exc=ValueError("tool failed"),
+    )
+    await ctx.run(lambda ctx: consume_agent_stream(run, ctx, nested=nested))  # type: ignore[arg-type]
+    events = await collect(ctx)
+    assert events[-1]["type"] == "error"
+    assert [e["toolCallId"] for e in events if e["type"] == "tool-output-error"] == [
+        "p",
+        "t",
+    ]
+    assert ctx.record is not None
+    partial = ctx.record.tool_calls[1].preliminary_output
+    assert partial["message"]["parts"][-1]["state"] == "output-error"
 
 
 async def test_consumer_disconnect_cancels_idle_run_and_keeps_partial_transcript():
@@ -746,6 +806,32 @@ async def test_nested_tool_calls_as_tool_parts():
         "in_2"
     ]
     assert "reasoning-delta" not in types(events)
+
+
+async def test_legacy_flat_tool_parts_are_scoped_by_parent():
+    ctx = StreamContext(collect=True)
+    handler = agent_tool_stream_handler(ctx, nested_tool_calls=True)
+
+    async def emit(parent: str, event: RunItemStreamEvent) -> None:
+        await handler(
+            {
+                "event": event,
+                "agent": RESEARCHER,
+                "tool_call": fn_call(parent, "research"),
+            }
+        )
+
+    await emit("a", tool_called("inner", "fetch", {}))
+    await emit("b", tool_called("inner", "fetch", {}))
+    await emit("b", tool_output("inner", "B"))
+    await emit("a", tool_output("inner", "A"))
+    await ctx.finish()
+    events = await collect(ctx)
+    assert ctx.record is not None
+    a, b = ctx.record.tool_calls
+    assert a.tool_call_id != b.tool_call_id
+    assert (a.output, b.output) == ("A", "B")
+    assert tool_outputs(events, b.tool_call_id)[0]["output"] == "B"
 
 
 async def test_nested_handler_noop_after_finish():
@@ -922,6 +1008,27 @@ async def test_nested_tools_render_inside_child_transcript():
             "errorText": SDK_DEFAULT_TOOL_ERROR,
         },
     ]
+
+
+async def test_generated_inner_id_does_not_collide_with_provider_id():
+    def script(t: NestedAgentTranscripts) -> list[Any]:
+        child = nested_via(t, RESEARCHER, fn_call("c", "research"))
+        unnamed = tool_called("unused", "fetch", {})
+        unnamed.item.raw_item.call_id = ""
+        unnamed.item.raw_item.id = None
+        return [
+            tool_called("c", "research", {}),
+            child(tool_called("tool_1", "search", {})),
+            child(tool_output("tool_1", "hits")),
+            child(unnamed),
+            tool_output("c", "ok"),
+        ]
+
+    events, _, _ = await run_nested(script)
+    parts = tool_outputs(events, "c")[-1]["output"]["message"]["parts"]
+    ids = [part["toolCallId"] for part in parts if part["type"] == "dynamic-tool"]
+    assert len(set(ids)) == 2
+    assert ids[0] == "tool_1"
 
 
 async def test_completed_message_does_not_duplicate_streamed_text():
@@ -1268,6 +1375,11 @@ async def test_failed_subagent_sends_transcript_as_data_part_without_wasted_flus
     data = [e for e in events if e["type"] == "data-subagent-transcript"]
     assert child_texts(data[0]["data"]) == ["ab"]
     assert ctx.record is not None
+    assert len(ctx.record.data_parts) == 1
+    saved = ctx.record.data_parts[0]
+    assert saved.name == "subagent-transcript"
+    assert saved.id == data[0]["id"]
+    assert saved.data == data[0]["data"]
     tc = ctx.record.tool_calls[0]
     # Finalized states in the record, even though nothing was re-published.
     assert child_texts(tc.preliminary_output) == ["ab"]
@@ -1433,19 +1545,6 @@ async def test_error_in_unmatched_child_run_does_not_fail_request(caplog):
     assert "Discarding nested transcript error" in caplog.text
 
 
-def reasoning_part(delta: str, summary_index: int, item_id: str = "rs_1") -> Any:
-    return RawResponsesStreamEvent(
-        data=ResponseReasoningSummaryTextDeltaEvent(
-            delta=delta,
-            item_id=item_id,
-            output_index=0,
-            sequence_number=0,
-            summary_index=summary_index,
-            type="response.reasoning_summary_text.delta",
-        )
-    )
-
-
 async def test_streamed_reasoning_summary_parts_are_separated():
     parent = fn_call("call_a", "research")
 
@@ -1453,9 +1552,9 @@ async def test_streamed_reasoning_summary_parts_are_separated():
         child = nested_via(t, RESEARCHER, parent)
         return [
             tool_called("call_a", "research", {}),
-            child(reasoning_part("**Plan** ", 0)),
-            child(reasoning_part("search", 0)),
-            child(reasoning_part("**Next** verify", 1)),
+            child(reasoning("**Plan** ")),
+            child(reasoning("search")),
+            child(reasoning("**Next** verify", summary_index=1)),
             tool_output("call_a", "ok"),
         ]
 
@@ -1470,9 +1569,9 @@ async def test_parent_streamed_reasoning_summary_parts_are_separated():
     events, _ = await run_agent(
         FakeRun(
             [
-                reasoning_part("**Plan** ", 0),
-                reasoning_part("search", 0),
-                reasoning_part("**Next** verify", 1),
+                reasoning("**Plan** "),
+                reasoning("search"),
+                reasoning("**Next** verify", summary_index=1),
             ]
         )
     )
@@ -1621,6 +1720,67 @@ def _normalize(lines: list[str]) -> list[str]:
             body = json.dumps(chunk, separators=(",", ":"))
         out.append(f"data: {body}")
     return out
+
+
+async def test_approval_resume_uses_the_original_card():
+    ctx = StreamContext(collect=True)
+    nested = NestedAgentTranscripts(ctx)
+    config = RunConfig(tracing_disabled=True)
+    child = Agent(name="Researcher", model=ScriptedModel(_child_turn))
+    tool = child.as_tool(
+        tool_name="research",
+        tool_description="Research",
+        needs_approval=True,
+        on_stream=nested.on_stream,
+    )
+    parent = Agent(name="Main", model=ScriptedModel(_parent_turn), tools=[tool])
+    run = Runner.run_streamed(parent, "go", run_config=config)
+    await consume_agent_stream(run, ctx, nested=nested)
+    state = run.to_state()
+    assert len(run.interruptions) == 2
+    for interruption in run.interruptions:
+        state.approve(interruption)
+    resumed = Runner.run_streamed(parent, state, run_config=config)
+    await consume_agent_stream(resumed, ctx, nested=nested)
+    await ctx.finish()
+    events = await collect(ctx)
+    assert types(events).count("tool-input-start") == 2
+    for cid, tag in (("call_a", "A"), ("call_b", "B")):
+        outputs = tool_outputs(events, cid)
+        assert outputs[0]["preliminary"]
+        assert outputs[-1]["output"]["result"] == f"{tag}-one {tag}-two"
+        assert sum(not event.get("preliminary") for event in outputs) == 1
+
+
+async def test_real_handoff_does_not_open_a_tool_card():
+    helper = Agent(name="Helper", model=ScriptedModel(_child_turn))
+    parent = Agent(
+        name="Main",
+        model=ScriptedModel(lambda _: ([], [fn_call("call_h", "transfer_to_helper")])),
+        handoffs=[helper],
+    )
+    ctx = StreamContext(collect=True)
+    run = Runner.run_streamed(parent, "go", run_config=RunConfig(tracing_disabled=True))
+    await consume_agent_stream(run, ctx, handoff_notes=False)
+    await ctx.finish()
+    events = await collect(ctx)
+    assert "reasoning-delta" not in types(events)
+    assert "tool-input-start" not in types(events)
+    assert ctx.record is not None and not ctx.record.tool_calls
+
+
+async def test_custom_tool_object_uses_sdk_serialization():
+    class Result:
+        def __str__(self):
+            return "compact result"
+
+    events, ctx = await run_agent(
+        FakeRun([tool_called("c", "fetch", {}), tool_output("c", Result())])
+    )
+    assert tool_outputs(events, "c")[0]["output"] == "compact result"
+    assert ctx.record is not None
+    assert ctx.record.tool_calls[0].output == "compact result"
+    assert types(events)[-1] == "finish"
 
 
 async def test_real_runner_parallel_subagents_end_to_end():

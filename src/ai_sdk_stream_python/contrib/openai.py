@@ -227,8 +227,9 @@ def convert_to_openai_messages(
 
         elif msg.role == "assistant":
             assistant_msg, tool_msgs = _assistant_messages(msg.parts, include_reasoning)
-            result.append(assistant_msg)
-            result.extend(tool_msgs)
+            if assistant_msg["content"] is not None or "tool_calls" in assistant_msg:
+                result.append(assistant_msg)
+                result.extend(tool_msgs)
 
     return result
 

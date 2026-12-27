@@ -5,7 +5,6 @@ Tests for StreamContext — lifecycle state machine and edge cases.
 from __future__ import annotations
 
 import asyncio
-import json
 import os
 import sys
 
@@ -14,6 +13,7 @@ import pytest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from pydantic import BaseModel
+from stream_helpers import collect as collect_stream
 
 from ai_sdk_stream_python import StreamContext
 from ai_sdk_stream_python.events import (
@@ -24,18 +24,6 @@ from ai_sdk_stream_python.events import (
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
-
-
-async def collect_stream(ctx: StreamContext) -> list[dict]:
-    """Drain ctx.stream() and return parsed event dicts (skipping [DONE])."""
-    events = []
-    async for chunk in ctx.stream():
-        if chunk.strip() == "data: [DONE]":
-            break
-        raw = chunk.removeprefix("data: ").strip()
-        if raw:
-            events.append(json.loads(raw))
-    return events
 
 
 async def run_and_collect(producer, **kwargs) -> list[dict]:

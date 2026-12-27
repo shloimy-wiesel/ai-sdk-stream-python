@@ -25,38 +25,9 @@ Install with the ``agents`` extra::
     pip install "ai-sdk-stream-python[agents]"
 
 The ``openai-agents`` package is only needed for building the agents; this
-module reads events by duck typing and never imports it at runtime.
+module only imports it lazily to resolve configured handoff names.
 
-Usage::
-
-    from agents import Agent, Runner
-    from ai_sdk_stream_python import StreamContext
-    from ai_sdk_stream_python.contrib.openai_agents import (
-        agent_tool_stream_handler,
-        consume_agent_stream,
-    )
-
-
-    @app.post("/chat")
-    async def chat(request: ChatRequest) -> StreamingResponse:
-        ctx = StreamContext()
-        researcher_tool = researcher.as_tool(
-            tool_name="research",
-            tool_description="Research a topic",
-            on_stream=agent_tool_stream_handler(ctx),
-        )
-        agent = Agent(name="Assistant", tools=[researcher_tool])
-
-        async def work(ctx: StreamContext) -> None:
-            result = Runner.run_streamed(agent, request.messages[-1].text)
-            await consume_agent_stream(result, ctx)
-
-        await ctx.run(work)
-        return StreamingResponse(
-            ctx.stream(),
-            media_type="text/event-stream",
-            headers=ctx.response_headers,
-        )
+See the README's OpenAI Agents SDK section for a FastAPI endpoint example.
 
 ``consume_agent_stream`` does **not** call ``ctx.finish()``; use it inside
 ``ctx.run(...)`` (which finishes, and turns exceptions into ``error`` events)
@@ -70,14 +41,15 @@ import inspect
 import json
 import logging
 import re
+import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, TypeVar
 
-from pydantic_core import to_jsonable_python
+from pydantic_core import PydanticSerializationError, to_jsonable_python
 
+from ..collect import DataPartRecord
 from ..context import StreamContext
-from ..events import DataEvent
 from ..types import (
     DataUIPart,
     MessagePart,
@@ -211,8 +183,17 @@ async def _write_note(ctx: StreamContext[Any], note: str) -> None:
     await ctx.write_reasoning(f"{sep}{note}")
 
 
-#: ``(error, output)`` — *output* is meaningful only when *error* is ``None``.
-_ToolResult = tuple[str | None, Any]
+@dataclass(frozen=True)
+class _ToolSuccess:
+    output: Any
+
+
+@dataclass(frozen=True)
+class _ToolFailure:
+    error: str
+
+
+_ToolResult = _ToolSuccess | _ToolFailure
 
 
 def _hosted_result(raw: Any) -> _ToolResult | None:
@@ -221,25 +202,34 @@ def _hosted_result(raw: Any) -> _ToolResult | None:
         return None
     error = _get(raw, "error")
     if error:
-        return str(error), None
+        return _ToolFailure(str(error))
+    status = _get(raw, "status")
+    if status in ("failed", "cancelled", "incomplete"):
+        return _ToolFailure(f"Hosted tool {status}")
     output = _get(raw, "output")
-    return None, output if output is not None else _dump(raw)
+    return _ToolSuccess(output if output is not None else _dump(raw))
 
 
 def _output_result(item: Any, detect: ToolErrorDetector) -> _ToolResult:
     """Result of a ``tool_output`` item, classified by *detect*."""
     error = detect(item)
-    return (error, None) if error is not None else (None, item.output)
+    if error is not None:
+        return _ToolFailure(error)
+    try:
+        return _ToolSuccess(to_jsonable_python(item.output))
+    except (PydanticSerializationError, ValueError):
+        # The SDK keeps the Python return object on the item but provides
+        # its model-facing representation on the raw function call output.
+        return _ToolSuccess(to_jsonable_python(_get(item.raw_item, "output")))
 
 
 async def _resolve_tool(
     ctx: StreamContext[Any], call_id: str, result: _ToolResult
 ) -> None:
-    error, output = result
-    if error is not None:
-        await ctx.fail_tool_call(call_id, error)
+    if isinstance(result, _ToolFailure):
+        await ctx.fail_tool_call(call_id, result.error)
     else:
-        await ctx.complete_tool_call(call_id, output)
+        await ctx.complete_tool_call(call_id, result.output)
 
 
 def _reasoning_delta_key(data: Any) -> tuple[Any, ...]:
@@ -252,21 +242,54 @@ def _reasoning_delta_key(data: Any) -> tuple[Any, ...]:
     )
 
 
-def _chat_deltas(data: Any) -> tuple[str, str]:
-    """Some compatible providers pass Chat Completions chunks through verbatim."""
+@dataclass(frozen=True)
+class _Delta:
+    item_id: str
+    text: str = ""
+    reasoning: str = ""
+    key: tuple[Any, ...] = ()
+
+
+def _raw_delta(data: Any) -> _Delta | None:
+    """Normalize Responses and Chat Completions deltas for either UI scope."""
+    kind = _get(data, "type")
+    if kind == "response.output_text.delta":
+        return _Delta(_get(data, "item_id"), text=_get(data, "delta"))
+    if kind in (
+        "response.reasoning_text.delta",
+        "response.reasoning_summary_text.delta",
+    ):
+        return _Delta(
+            _get(data, "item_id"),
+            reasoning=_get(data, "delta"),
+            key=_reasoning_delta_key(data),
+        )
     choices = _get(data, "choices")
+    if (
+        kind
+        and kind != "chat.completion.chunk"
+        and not choices
+        and not _get(data, "reasoning_content")
+    ):
+        return None
     delta = _get(choices[0], "delta") if choices else _get(data, "delta", data)
-    return (
-        _get(delta, "reasoning_content") or _get(data, "reasoning_content") or "",
-        _get(delta, "content") or "",
+    return _Delta(
+        "chat",
+        reasoning=_get(delta, "reasoning_content")
+        or _get(data, "reasoning_content")
+        or "",
+        text=_get(delta, "content") or "",
+        key=("chat",),
     )
 
 
-async def _begin_tool(ctx: StreamContext[Any], item: Any) -> str:
+async def _begin_tool(
+    ctx: StreamContext[Any], item: Any, call_id: str | None = None
+) -> str:
     """Emit a tool part for a ``tool_called`` item; return its ``toolCallId``."""
     raw = item.raw_item
     handle = await ctx.begin_tool_call(
-        _tool_name(item), _tool_input(raw), tool_call_id=_call_id(raw)
+        _tool_name(item), _tool_input(raw), tool_call_id=call_id or _call_id(raw)
     )
     result = _hosted_result(raw)
     if result is not None:
@@ -274,7 +297,20 @@ async def _begin_tool(ctx: StreamContext[Any], item: Any) -> str:
     return handle.toolCallId
 
 
-def _raw_calls(data: Any) -> list[Any]:
+def _handoff_names(agent: Any) -> set[str]:
+    """Resolve both Agent and Handoff entries using the SDK's naming rules."""
+    handoffs = _get(agent, "handoffs")
+    if not handoffs:
+        return set()
+    from agents import Handoff
+
+    return {
+        h.tool_name if isinstance(h, Handoff) else Handoff.default_tool_name(h)
+        for h in handoffs
+    }
+
+
+def _raw_calls(data: Any, handoffs: set[str]) -> list[Any]:
     """Some models only send completed items in the final response."""
     if _get(data, "type") == "response.output_item.done":
         items = [data.item]
@@ -282,17 +318,12 @@ def _raw_calls(data: Any) -> list[Any]:
         items = _get(data.response, "output") or []
     else:
         return []
-    return [raw for raw in items if _get(raw, "type") in _RUN_TOOL_CALL_TYPES]
-
-
-async def _end_tool(
-    ctx: StreamContext[Any], item: Any, detect_tool_error: ToolErrorDetector
-) -> None:
-    """Emit the output (or error) for a ``tool_output`` item."""
-    call_id = _call_id(item.raw_item)
-    if call_id is None:
-        return
-    await _resolve_tool(ctx, call_id, _output_result(item, detect_tool_error))
+    return [
+        raw
+        for raw in items
+        if _get(raw, "type") in _RUN_TOOL_CALL_TYPES
+        and _get(raw, "name") not in handoffs
+    ]
 
 
 async def _write_usage(ctx: StreamContext[Any], result: Any) -> None:
@@ -401,55 +432,42 @@ async def consume_agent_stream(
     opened_tools: set[str] = set()
     resolved: set[str] = set()
     handoff_requests: dict[str, str] = {}
+    handoffs = _handoff_names(_get(result, "current_agent"))
+    failed = False
 
-    owner = asyncio.current_task()
-    if owner is not None:
-        ctx._disconnect_tasks.add(owner)
+    unregister = ctx.cancel_on_disconnect()
     try:
         if nested is not None:
             nested._open(ctx)
-        if ctx.is_finished:
+        if ctx.is_finished or ctx.is_disconnected:
             result.cancel()
             return
         async for event in result.stream_events():
-            if ctx.is_finished:
+            if ctx.is_finished or ctx.is_disconnected:
                 result.cancel()
                 break
 
             if event.type == "raw_response_event":
                 data = event.data
                 dtype = _get(data, "type")
-                if (
-                    not dtype
-                    or dtype == "chat.completion.chunk"
-                    or _get(data, "reasoning_content")
-                ):
-                    reasoning, content = _chat_deltas(data)
-                    if reasoning:
-                        await ctx.write_reasoning(reasoning)
-                    if content:
-                        await ctx.write_text(content)
-                elif data.type == "response.created":
+                delta = _raw_delta(data)
+                if delta is not None:
+                    if delta.reasoning:
+                        streamed_reasoning.add(delta.item_id)
+                        # Keep separate reasoning summary parts readable.
+                        sep = (
+                            "\n\n"
+                            if reasoning_key not in (None, delta.key)
+                            and ctx.current_reasoning_id is not None
+                            else ""
+                        )
+                        reasoning_key = delta.key
+                        await ctx.write_reasoning(sep + delta.reasoning)
+                    if delta.text:
+                        await ctx.write_text(delta.text)
+                elif dtype == "response.created":
                     streamed_reasoning.clear()
                     reasoning_key = None
-                elif data.type == "response.output_text.delta":
-                    await ctx.write_text(data.delta)
-                elif (
-                    data.type == "response.reasoning_text.delta"
-                    or data.type == "response.reasoning_summary_text.delta"
-                ):
-                    streamed_reasoning.add(data.item_id)
-                    # Separate summary parts / items like the non-streamed
-                    # path (``_reasoning_summary``) does.
-                    key = _reasoning_delta_key(data)
-                    sep = (
-                        "\n\n"
-                        if reasoning_key not in (None, key)
-                        and ctx.current_reasoning_id is not None
-                        else ""
-                    )
-                    reasoning_key = key
-                    await ctx.write_reasoning(sep + data.delta)
                 elif (
                     data.type == "response.output_item.done"
                     and _get(data.item, "type") == "reasoning"
@@ -463,11 +481,11 @@ async def consume_agent_stream(
                     if summary:
                         await ctx.write_reasoning(summary)
                 elif dtype in ("response.output_item.done", "response.completed"):
-                    for raw in _raw_calls(data):
+                    for raw in _raw_calls(data, handoffs):
                         call_id = _call_id(raw)
                         if (
                             not call_id
-                            or call_id in opened_tools
+                            or ctx.has_open_tool_call(call_id)
                             or call_id in resolved
                         ):
                             continue
@@ -481,13 +499,17 @@ async def consume_agent_stream(
                             nested._parent_started(call_id)
 
             elif event.type == "agent_updated_stream_event":
+                handoffs = _handoff_names(event.new_agent)
                 await ctx.new_step()
 
             elif event.type == "run_item_stream_event":
                 name, item = event.name, event.item
                 if name == "tool_called":
-                    if _call_id(item.raw_item) not in opened_tools:
+                    if not ctx.has_open_tool_call(_call_id(item.raw_item) or ""):
                         call_id = await _begin_tool(ctx, item)
+                        if not ctx.has_open_tool_call(call_id):  # hosted tool
+                            resolved.add(call_id)
+                            continue
                         resolved.discard(call_id)
                         opened_tools.add(call_id)
                         if nested is not None:
@@ -496,10 +518,13 @@ async def consume_agent_stream(
                     call_id = _call_id(item.raw_item)
                     if not call_id or call_id in resolved:
                         continue
-                    if call_id not in opened_tools:
+                    # Approval resumes can supply only the output. The input
+                    # is still on this context from the interrupted run.
+                    if not ctx.has_open_tool_call(call_id):
                         raise ValueError(f"Tool output without input for {call_id!r}")
-                    if nested is None or not await nested._finalize(item, detect):
-                        await _end_tool(ctx, item, detect)
+                    opened_tools.add(call_id)
+                    if nested is None or not nested._finalize(item, detect):
+                        await _resolve_tool(ctx, call_id, _output_result(item, detect))
                     opened_tools.discard(call_id)
                     resolved.add(call_id)
                 elif name == "reasoning_item_created":
@@ -532,6 +557,7 @@ async def consume_agent_stream(
         if nested is not None:
             nested._raise_pending()
     except BaseException:
+        failed = True
         # Cancellation (client gone) or a failed ctx write: stop the run so its
         # background model/tool tasks don't keep going.  Errors raised by the
         # run itself leave it complete, so this is a no-op for them.
@@ -539,10 +565,13 @@ async def consume_agent_stream(
             result.cancel()
         raise
     finally:
-        if owner is not None:
-            ctx._disconnect_tasks.discard(owner)
+        unregister()
         if nested is not None and nested._ctx is ctx:
             nested.close()
+        if failed and not ctx.is_finished:
+            for call_id in opened_tools:
+                if ctx.has_open_tool_call(call_id):
+                    await ctx.fail_tool_call(call_id, "Tool run did not complete")
 
     await _write_usage(ctx, result)
 
@@ -582,6 +611,10 @@ def agent_tool_stream_handler(
         *nested_tool_calls* is ``True``.
     """
     detect = detect_tool_error or _default_tool_error
+    # Keep provider IDs when unique for compatibility. Separate parallel
+    # invocations that use the same local ID, even after the first resolves.
+    scoped_ids: dict[tuple[str, str], str] = {}
+    used_ids: set[str] = set()
 
     async def on_stream(payload: AgentToolStreamEvent) -> None:
         if ctx.is_finished:
@@ -591,15 +624,23 @@ def agent_tool_stream_handler(
             return
         agent_name = getattr(payload.get("agent"), "name", None) or "agent"
         name, item = event.name, event.item
+        parent = _get(payload.get("tool_call"), "call_id") or ""
 
         if name == "tool_called":
             if nested_tool_calls:
-                await _begin_tool(ctx, item)
+                local_id = _call_id(item.raw_item) or str(uuid.uuid4())
+                wire_id = local_id
+                if local_id in used_ids or ctx.has_open_tool_call(local_id):
+                    wire_id = str(uuid.uuid4())
+                used_ids.add(wire_id)
+                scoped_ids[parent, local_id] = await _begin_tool(ctx, item, wire_id)
             else:
                 await _write_note(ctx, f"[{agent_name}] Calling {_tool_name(item)}")
         elif name == "tool_output":
             if nested_tool_calls:
-                await _end_tool(ctx, item, detect)
+                call_id = scoped_ids.pop((parent, _call_id(item.raw_item) or ""), None)
+                if call_id and ctx.has_open_tool_call(call_id):
+                    await _resolve_tool(ctx, call_id, _output_result(item, detect))
         elif name == "message_output_created":
             text = _message_text(item.raw_item)
             if text:
@@ -654,6 +695,9 @@ def unwrap_subagent_output(output: Any) -> Any:
     return output
 
 
+_Part = TypeVar("_Part", bound=MessagePart)
+
+
 @dataclass
 class _ChildRun:
     """Accumulated UI message of one sub-agent invocation (one parent call)."""
@@ -669,6 +713,7 @@ class _ChildRun:
     # Reasoning item id → key of the summary/content part last streamed into it.
     reasoning_keys: dict[str, tuple[Any, ...]] = field(default_factory=dict)
     tools: dict[str, ToolUIPart] = field(default_factory=dict)
+    handoffs: set[str] = field(default_factory=set)
     new_step: bool = True
     dirty: bool = False
     last_publish: float | None = None
@@ -687,19 +732,74 @@ class _ChildRun:
         for part in self.message.parts:
             if isinstance(part, (TextUIPart, ReasoningUIPart)):
                 part.state = "done"
+            elif isinstance(part, ToolUIPart) and part.state == "input-available":
+                _resolve_part(part, _ToolFailure("Tool run did not complete"))
 
+    def add(self, part: _Part) -> _Part:
+        if self.new_step:
+            self.new_step = False
+            self.message.parts.append(StepStartUIPart())
+        self.message.parts.append(part)
+        self.dirty = True
+        return part
 
-_Part = TypeVar("_Part", bound=MessagePart)
+    def append(self, delta: _Delta, *, include_reasoning: bool) -> None:
+        item_id = delta.item_id
+        if include_reasoning and delta.reasoning:
+            reasoning = self.reasonings.get(item_id)
+            if reasoning is None:
+                reasoning = self.reasonings[item_id] = self.add(
+                    ReasoningUIPart(text="", state="streaming")
+                )
+            elif self.reasoning_keys.get(item_id) != delta.key and reasoning.text:
+                reasoning.text += "\n\n"
+            self.reasoning_keys[item_id] = delta.key
+            reasoning.text += delta.reasoning
+            self.dirty = True
+        if delta.text:
+            text = self.texts.get(item_id)
+            if text is None:
+                text = self.texts[item_id] = self.add(
+                    TextUIPart(text="", state="streaming")
+                )
+            text.text += delta.text
+            self.dirty = True
+
+    def add_tool(self, raw: Any, name: str) -> None:
+        tcid = _call_id(raw) or str(uuid.uuid4())
+        if tcid in self.tools:
+            return
+        part = ToolUIPart(
+            type="dynamic-tool",
+            toolName=name,
+            toolCallId=tcid,
+            state="input-available",
+            input=_tool_input(raw),
+        )
+        self.tools[tcid] = self.add(part)
+        result = _hosted_result(raw)
+        if result is not None:
+            _resolve_part(part, result)
+
+    def snapshot(self) -> dict[str, Any]:
+        message = self.message.model_dump(mode="json", exclude_none=True)
+        for part in message["parts"]:
+            if part.get("state") == "output-available":
+                part.setdefault("output", None)
+        return {
+            "kind": SUBAGENT_OUTPUT_KIND,
+            "version": SUBAGENT_OUTPUT_VERSION,
+            "agentName": self.agent_name,
+            "message": message,
+        }
 
 
 def _resolve_part(part: ToolUIPart, result: _ToolResult) -> None:
-    error, output = result
-    if error is not None:
+    if isinstance(result, _ToolFailure):
         part.state = "output-error"
-        part.errorText = error
+        part.errorText = result.error
     else:
-        # Validate before mutating so serialization errors go to the producer.
-        part.output = to_jsonable_python(output)
+        part.output = result.output
         part.state = "output-available"
 
 
@@ -856,6 +956,9 @@ class NestedAgentTranscripts:
         run = self._runs.get(call_id)
         if run is None:
             run = self._runs[call_id] = _ChildRun(call_id, agent_name)
+            run.handoffs = _handoff_names(payload.get("agent"))
+            if self._ctx.has_open_tool_call(call_id):
+                self._open_calls.add(call_id)
         if run.error is not None:
             return
         try:
@@ -868,22 +971,14 @@ class NestedAgentTranscripts:
 
     # ── Accumulation ──────────────────────────────────────────────────────
 
-    def _add(self, run: _ChildRun, part: _Part) -> _Part:
-        if run.new_step:
-            run.new_step = False
-            run.message.parts.append(StepStartUIPart())
-        run.message.parts.append(part)
-        run.dirty = True
-        return part
-
     def _done_reasoning(self, run: _ChildRun, item_id: Any, summary: str) -> None:
         part = run.reasonings.get(item_id)
         if part is not None and part.state != "done":
             part.state = "done"
             run.dirty = True
         elif part is None and self._include_reasoning and summary:
-            run.reasonings[item_id] = self._add(
-                run, ReasoningUIPart(text=summary, state="done")
+            run.reasonings[item_id] = run.add(
+                ReasoningUIPart(text=summary, state="done")
             )
 
     def _apply(self, run: _ChildRun, event: Any) -> bool:
@@ -895,21 +990,15 @@ class NestedAgentTranscripts:
         if etype == "raw_response_event":
             data = event.data
             dtype = _get(data, "type")
-            if (
-                not dtype
-                or dtype == "chat.completion.chunk"
-                or _get(data, "reasoning_content")
-            ):
-                reasoning, content = _chat_deltas(data)
-                if reasoning and self._include_reasoning:
-                    self._append_reasoning(run, "chat", reasoning, ("chat",))
-                if content:
-                    self._append_text(run, "chat", content)
+            delta = _raw_delta(data)
+            if delta is not None:
+                run.append(delta, include_reasoning=self._include_reasoning)
             else:
                 self._apply_raw(run, data)
             return dtype in ("response.output_item.done", "response.completed")
 
         if etype == "agent_updated_stream_event":
+            run.handoffs = _handoff_names(event.new_agent)
             run.new_step = True
             return False
 
@@ -940,13 +1029,13 @@ class NestedAgentTranscripts:
                     part.state = "done"
                     run.dirty = True
             elif text:
-                part = self._add(run, TextUIPart(text=text, state="done"))
+                part = run.add(TextUIPart(text=text, state="done"))
             if msg_id is not None and part is not None:
                 run.texts[msg_id] = part
         elif name == "reasoning_item_created":
             self._done_reasoning(run, _get(raw, "id"), _reasoning_summary(raw))
         elif name == "tool_called":
-            self._add_tool(run, raw, _tool_name(item))
+            run.add_tool(raw, _tool_name(item))
         elif name == "tool_output":
             tcid = _call_id(raw)
             part = run.tools.get(tcid) if tcid is not None else None
@@ -956,30 +1045,13 @@ class NestedAgentTranscripts:
         elif name == "handoff_occured":
             tool = run.tools.get(_call_id(raw) or "")
             if tool is not None:
-                _resolve_part(tool, (None, _get(raw, "output")))
+                _resolve_part(tool, _ToolSuccess(_get(raw, "output")))
             source = getattr(getattr(item, "source_agent", None), "name", None)
             target = getattr(getattr(item, "target_agent", None), "name", None)
-            self._add(
-                run,
+            run.add(
                 DataUIPart(type="data-handoff", data={"from": source, "to": target}),
             )
         return True
-
-    def _add_tool(self, run: _ChildRun, raw: Any, name: str) -> None:
-        tcid = _call_id(raw) or f"tool_{len(run.tools)}"
-        if tcid in run.tools:
-            return
-        part = ToolUIPart(
-            type="dynamic-tool",
-            toolName=name,
-            toolCallId=tcid,
-            state="input-available",
-            input=_tool_input(raw),
-        )
-        run.tools[tcid] = self._add(run, part)
-        result = _hosted_result(raw)
-        if result is not None:
-            _resolve_part(part, result)
 
     def _apply_raw(self, run: _ChildRun, data: Any) -> None:
         dtype = _get(data, "type")
@@ -990,18 +1062,6 @@ class NestedAgentTranscripts:
             run.texts.clear()
             run.reasonings.clear()
             run.reasoning_keys.clear()
-        elif dtype == "response.output_text.delta":
-            if data.delta:
-                self._append_text(run, data.item_id, data.delta)
-        elif dtype in (
-            "response.reasoning_text.delta",
-            "response.reasoning_summary_text.delta",
-        ):
-            if not self._include_reasoning or not data.delta:
-                return
-            self._append_reasoning(
-                run, data.item_id, data.delta, _reasoning_delta_key(data)
-            )
         elif (
             dtype == "response.output_item.done"
             and _get(data.item, "type") == "reasoning"
@@ -1010,42 +1070,11 @@ class NestedAgentTranscripts:
                 run, _get(data.item, "id"), _reasoning_summary(data.item)
             )
         elif dtype in ("response.output_item.done", "response.completed"):
-            for raw in _raw_calls(data):
+            for raw in _raw_calls(data, run.handoffs):
                 if _call_id(raw):
-                    self._add_tool(run, raw, _get(raw, "name") or "tool")
-
-    def _append_text(self, run: _ChildRun, item_id: str, delta: str) -> None:
-        part = run.texts.get(item_id)
-        if part is None:
-            part = run.texts[item_id] = self._add(
-                run, TextUIPart(text="", state="streaming")
-            )
-        part.text += delta
-        run.dirty = True
-
-    def _append_reasoning(
-        self, run: _ChildRun, item_id: str, delta: str, key: tuple[Any, ...]
-    ) -> None:
-        part = run.reasonings.get(item_id)
-        if part is None:
-            part = run.reasonings[item_id] = self._add(
-                run, ReasoningUIPart(text="", state="streaming")
-            )
-        elif run.reasoning_keys.get(item_id) != key and part.text:
-            part.text += "\n\n"
-        run.reasoning_keys[item_id] = key
-        part.text += delta
-        run.dirty = True
+                    run.add_tool(raw, _get(raw, "name") or "tool")
 
     # ── Publishing ────────────────────────────────────────────────────────
-
-    def _envelope(self, run: _ChildRun) -> dict[str, Any]:
-        return {
-            "kind": SUBAGENT_OUTPUT_KIND,
-            "version": SUBAGENT_OUTPUT_VERSION,
-            "agentName": run.agent_name,
-            "message": run.message.model_dump(mode="json", exclude_none=True),
-        }
 
     def _can_publish(self, run: _ChildRun) -> bool:
         return (
@@ -1084,7 +1113,7 @@ class NestedAgentTranscripts:
             return
         run.dirty = False
         run.last_publish = asyncio.get_running_loop().time()
-        self._ctx._write_preliminary_tool_output(run.call_id, self._envelope(run))
+        self._ctx.publish_tool_snapshot(run.call_id, run.snapshot())
 
     def _fail(self, run: _ChildRun, error: str) -> None:
         """Resolve *run*'s parent card as failed, keeping its transcript."""
@@ -1093,16 +1122,17 @@ class NestedAgentTranscripts:
         ctx = self._ctx
         run.finish_parts()
         transcript = None
+        data_part = None
         if run.message.parts:
-            transcript = self._envelope(run)
-            ctx.write_event_to_stream(
-                DataEvent(
-                    type=f"data-{SUBAGENT_TRANSCRIPT_DATA}",
-                    id=f"subagent_{run.call_id}",
-                    data={"toolCallId": run.call_id, **transcript},
-                )
+            transcript = run.snapshot()
+            data_part = DataPartRecord(
+                name=SUBAGENT_TRANSCRIPT_DATA,
+                id=f"subagent_{run.call_id}",
+                data={"toolCallId": run.call_id, **transcript},
             )
-        ctx._fail_tool_call(run.call_id, error, partial=transcript)
+        ctx.fail_tool_call_nowait(
+            run.call_id, error, partial=transcript, data_part=data_part
+        )
 
     # ── Parent lifecycle (called by consume_agent_stream) ─────────────────
 
@@ -1120,7 +1150,7 @@ class NestedAgentTranscripts:
         if run is not None:
             self._touch(run, flush=True)
 
-    async def _finalize(self, item: Any, detect: ToolErrorDetector) -> bool:
+    def _finalize(self, item: Any, detect: ToolErrorDetector) -> bool:
         """Resolve the parent tool part; ``False`` if *item* isn't ours."""
         call_id = _call_id(item.raw_item)
         if call_id is None or call_id not in self._open_calls:
@@ -1131,16 +1161,16 @@ class NestedAgentTranscripts:
             return False
         if run.error is not None:
             raise run.error
-        error, output = _output_result(item, detect)
-        if error is not None:
-            self._fail(run, error)
+        result = _output_result(item, detect)
+        if isinstance(result, _ToolFailure):
+            self._fail(run, result.error)
             del self._runs[call_id]
             return True
         run.cancel_timer()
         run.finish_parts()
-        final = self._envelope(run)
-        final["result"] = to_jsonable_python(output)
-        await self._ctx.complete_tool_call(run.call_id, final)
+        final = run.snapshot()
+        final["result"] = result.output
+        self._ctx.publish_tool_snapshot(run.call_id, final, final=True)
         self._open_calls.discard(call_id)
         del self._runs[call_id]
         return True

@@ -861,6 +861,8 @@ class TestConvertToOpenAIMessages:
         assert convert_to_openai_messages([msg]) == [
             {"role": "assistant", "content": "hello"}
         ]
+        msg.parts.pop(0)
+        assert convert_to_openai_messages([msg]) == []
 
     def test_assistant_tool_call_output_error(self):
         """output-error state → tool_calls + tool message with errorText."""

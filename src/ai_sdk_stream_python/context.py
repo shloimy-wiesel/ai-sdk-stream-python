@@ -174,6 +174,7 @@ class StreamContext(Generic[_InfoT]):
         # Tool calls whose part exists and has no final output / error yet.
         self._open_tool_calls: dict[str, ToolCallRecord | None] = {}
         self._disconnect_tasks: set[asyncio.Task[Any]] = set()
+        self._disconnected = False
 
         # Collection — auto-enabled when on_finish is provided
         self._collect: bool = collect or on_finish is not None
@@ -205,6 +206,15 @@ class StreamContext(Generic[_InfoT]):
     @property
     def is_finished(self) -> bool:
         return self._finished
+
+    @property
+    def is_disconnected(self) -> bool:
+        """Whether the SSE consumer left before the producer finished."""
+        return self._disconnected
+
+    def has_open_tool_call(self, tool_call_id: str) -> bool:
+        """Whether this stream already has an unresolved input for this call."""
+        return tool_call_id in self._open_tool_calls
 
     @property
     def tool_calls_in_reasoning(self) -> bool:
@@ -505,14 +515,7 @@ class StreamContext(Generic[_InfoT]):
         When collecting, any earlier preliminary snapshot is dropped from the
         record: the final output supersedes it.
         """
-        self.write_event_to_stream(
-            ToolOutputAvailableEvent(toolCallId=tool_call_id, output=output)
-        )
-        tc = self._open_tool_calls.pop(tool_call_id, None)
-        if tc is not None:
-            tc.output = output
-            tc.state = "output-available"
-            tc.preliminary_output = None
+        self.publish_tool_snapshot(tool_call_id, copy.deepcopy(output), final=True)
 
     async def write_preliminary_tool_output(
         self, tool_call_id: str, output: Any
@@ -538,11 +541,17 @@ class StreamContext(Generic[_InfoT]):
 
         The snapshot is copied before queuing so the caller may keep updating it.
         """
-        self._write_preliminary_tool_output(tool_call_id, copy.deepcopy(output))
+        self.publish_tool_snapshot(tool_call_id, copy.deepcopy(output))
 
-    def _write_preliminary_tool_output(self, tool_call_id: str, output: Any) -> None:
-        # Sync core for timer callbacks; callers supply a private snapshot.
-        if tool_call_id not in self._open_tool_calls:
+    def publish_tool_snapshot(
+        self, tool_call_id: str, output: Any, *, final: bool = False
+    ) -> None:
+        """Publish a private snapshot from a synchronous callback.
+
+        Ownership transfers to the context. For mutable buffers use
+        ``await write_preliminary_tool_output(...)``, which takes a copy.
+        """
+        if not final and not self.has_open_tool_call(tool_call_id):
             raise RuntimeError(
                 f"No open tool call {tool_call_id!r}: preliminary outputs must "
                 "come after begin_tool_call / start_tool_input and before "
@@ -550,21 +559,44 @@ class StreamContext(Generic[_InfoT]):
             )
         self.write_event_to_stream(
             ToolOutputAvailableEvent(
-                toolCallId=tool_call_id, output=output, preliminary=True
+                toolCallId=tool_call_id,
+                output=output,
+                preliminary=None if final else True,
             )
         )
         tc = self._open_tool_calls.get(tool_call_id)
-        if tc is not None:
+        if final:
+            self._open_tool_calls.pop(tool_call_id, None)
+            if tc is not None:
+                tc.output = output
+                tc.state = "output-available"
+                tc.preliminary_output = None
+        elif tc is not None:
             tc.preliminary_output = output
 
     async def fail_tool_call(self, tool_call_id: str, error: str) -> None:
         """Emit ``tool-output-error`` when a tool call fails."""
-        self._fail_tool_call(tool_call_id, error)
+        self.fail_tool_call_nowait(tool_call_id, error)
 
-    def _fail_tool_call(
-        self, tool_call_id: str, error: str, *, partial: Any = None
+    def fail_tool_call_nowait(
+        self,
+        tool_call_id: str,
+        error: str,
+        *,
+        partial: Any = None,
+        data_part: DataPartRecord | None = None,
     ) -> None:
-        # Sync core of fail_tool_call (usable from sync cleanup paths).
+        """Fail an open call during synchronous cleanup, optionally retaining progress.
+
+        The client clears previous outputs on failure. Supply a persistent data
+        part to keep a snapshot visible and ``partial`` for the tool record.
+        """
+        if data_part is not None:
+            self._emit_data(
+                data_part,
+                transient=False,
+                collect=self._open_tool_calls.get(tool_call_id) is not None,
+            )
         self.write_event_to_stream(
             ToolOutputErrorEvent(toolCallId=tool_call_id, errorText=error)
         )
@@ -603,15 +635,24 @@ class StreamContext(Generic[_InfoT]):
                 "Use only alphanumeric characters, hyphens, or underscores."
             )
         await self._ensure_started()
-        event = DataEvent(
-            type=f"data-{name}",
-            data=data,
-            id=id,
-            transient=transient or None,
+        self._emit_data(
+            DataPartRecord(name, data, id), transient=transient, collect=collect
         )
-        if self._should_collect(collect) and self._record is not None and not transient:
-            self._record.data_parts.append(DataPartRecord(name=name, data=data, id=id))
-        self.write_event_to_stream(event)
+
+    def _emit_data(
+        self, part: DataPartRecord, *, transient: bool, collect: bool | None
+    ) -> None:
+        record = self._should_collect(collect)
+        self.write_event_to_stream(
+            DataEvent(
+                type=f"data-{part.name}",
+                data=part.data,
+                id=part.id,
+                transient=transient or None,
+            )
+        )
+        if record and self._record is not None and not transient:
+            self._record.data_parts.append(part)
 
     async def write_file(
         self, url: str, media_type: str, *, collect: bool | None = None
@@ -764,6 +805,14 @@ class StreamContext(Generic[_InfoT]):
         self._queue.put_nowait(None)
         self._cancel_disconnected_tasks()
 
+    def cancel_on_disconnect(self) -> Callable[[], None]:
+        """Register the current producer task. Call the returned cleanup in finally."""
+        task = asyncio.current_task()
+        if task is None:
+            raise RuntimeError("cancel_on_disconnect requires an asyncio task")
+        self._disconnect_tasks.add(task)
+        return lambda: self._disconnect_tasks.discard(task)
+
     def _cancel_disconnected_tasks(self) -> None:
         # An adapter may be blocked waiting for the next provider event.
         for task in self._disconnect_tasks:
@@ -854,6 +903,7 @@ class StreamContext(Generic[_InfoT]):
                 yield ev.encode()
         finally:
             if not self._finished:
+                self._disconnected = True
                 self._cancel_disconnected_tasks()
 
 

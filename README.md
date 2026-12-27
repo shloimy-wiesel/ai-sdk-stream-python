@@ -240,6 +240,11 @@ it. When the tool fails, the last snapshot is kept. Calling
 `write_preliminary_tool_output` before the part starts or after it is resolved
 raises `RuntimeError`.
 
+**Migration from 0.4.x:** AI SDK v6 requires `errorText` on `tool-output-error`.
+If you parse SSE or `ToolOutputErrorEvent.model_dump()` directly, read `errorText`
+instead of `error`. Python constructors still accept `error=`, and the `.error`
+property and `ToolCallRecord.error` remain available.
+
 `ctx.record` is `None` when `collect=False` (the default). The record is built incrementally as events are emitted, and is fully available after `finish()` completes.
 
 ### `ctx.run()` — safe task runner
@@ -392,13 +397,16 @@ Notes:
 - **Tool errors.** The SDK reports a raising tool as an ordinary string output
   (from the tool's `failure_error_function`). By default, exception objects and the
   SDK's default failure and timeout messages become `tool-output-error`. If you use a custom
-  `failure_error_function`, pass `detect_tool_error=lambda item: ...`.
+  `failure_error_function`, pass `detect_tool_error=lambda item: ...`. A run
+  exception also fails any tools still executing. For Python return objects
+  that cannot be encoded as JSON, the adapter uses the SDK's serialized output.
 - **When the card appears.** The SDK queues `tool_called` only once the step's
   tools have *returned*, so a card built from it alone would pop up already
   finished. Calls the SDK runs itself (`function_call`) are therefore opened
   from the raw item the model emits, and show as running for as long as the
   tool takes. Hosted calls (web search, MCP, …) carry their own result and are
-  still opened and resolved from `tool_called`.
+  still opened and resolved from `tool_called`. Configured handoffs are
+  excluded from raw tool cards.
 - **Nested agents.** `agent_tool_stream_handler(ctx)` keeps sub-agent output out of
   the answer text. It writes whole-item reasoning notes (`[Researcher] Calling search`)
   so individual tokens from parallel runs stay together. Pass
@@ -488,9 +496,10 @@ part: `id` is `"subagent_<call_id>"`, and `data` is the envelope plus
   reports them as an `error` event. Errors from child runs whose parent card
   never appeared (e.g. a deeper agent wired to the same callback) are only
   logged.
-- When `consume_agent_stream` ends, cards still running are failed and late
-  callbacks are ignored. The same `NestedAgentTranscripts` can be passed to a
-  later `consume_agent_stream`, e.g. a resume after an approval interruption.
+- When `consume_agent_stream` ends, unfinished child transcripts are marked
+  failed and late callbacks are ignored. Calls awaiting approval keep their
+  input card. Resume with the same `StreamContext` and `NestedAgentTranscripts`
+  before finishing the stream, so the SDK's output can resolve that card.
 - Nested events that cannot be attributed to one call are dropped with a logged
   warning. This covers events with no originating tool call, and calls whose id
   is the SDK's shared `__fake_id__` placeholder.

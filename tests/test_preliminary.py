@@ -2,22 +2,11 @@
 
 from __future__ import annotations
 
-import json
-
 import pytest
+from stream_helpers import collect
 
 from ai_sdk_stream_python import StreamContext
 from ai_sdk_stream_python.events import ToolOutputAvailableEvent, ToolOutputErrorEvent
-
-
-async def collect(ctx: StreamContext) -> list[dict]:
-    events = []
-    async for raw in ctx.stream():
-        body = raw.strip().removeprefix("data: ")
-        if body == "[DONE]":
-            break
-        events.append(json.loads(body))
-    return events
 
 
 def outputs(events: list[dict]) -> list[tuple[object, bool | None]]:
@@ -117,6 +106,18 @@ async def test_streaming_input_states():
     assert ctx.record.tool_calls[0].state == "input-streaming"
     await ctx.finish_tool_input(h.toolCallId, "t", {"a": 1})
     assert ctx.record.tool_calls[0].state == "input-available"
+
+
+async def test_mutating_a_final_result_does_not_change_the_record_or_stream():
+    ctx = StreamContext(collect=True)
+    h = await ctx.begin_tool_call("t", {})
+    snapshot = {"parts": ["a"]}
+    await ctx.complete_tool_call(h.toolCallId, snapshot)
+    snapshot["parts"].append("b")
+    await ctx.finish()
+    assert ctx.record is not None
+    assert ctx.record.tool_calls[0].output == {"parts": ["a"]}
+    assert outputs(await collect(ctx)) == [({"parts": ["a"]}, None)]
 
 
 async def test_preliminary_before_tool_part_starts_raises():

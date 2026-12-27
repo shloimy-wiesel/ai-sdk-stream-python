@@ -6,13 +6,54 @@ import {
 } from "ai";
 
 type Tool = ToolUIPart | DynamicToolUIPart;
+type ChildTool = {
+  type: "dynamic-tool";
+  toolName: string;
+  toolCallId: string;
+  input: unknown;
+} & (
+  | { state: "input-available" }
+  | { state: "output-available"; output: unknown }
+  | { state: "output-error"; errorText: string }
+);
+type Child =
+  | { type: "text" | "reasoning"; text: string }
+  | { type: "step-start" }
+  | { type: "data-handoff"; data: { to: string } }
+  | ChildTool;
 type Transcript = {
   agentName: string;
-  message: UIMessage;
+  message: { id: string; role: "assistant"; parts: Child[] };
 };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null;
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isChildPart(part: unknown): part is Child {
+  if (!isRecord(part)) {
+    return false;
+  }
+  switch (part.type) {
+    case "step-start":
+      return true;
+    case "reasoning":
+    case "text":
+      return typeof part.text === "string";
+    case "data-handoff":
+      return isRecord(part.data) && typeof part.data.to === "string";
+    case "dynamic-tool":
+      return (
+        typeof part.toolName === "string" &&
+        typeof part.toolCallId === "string" &&
+        "input" in part &&
+        (part.state === "input-available" ||
+          (part.state === "output-available" && "output" in part) ||
+          (part.state === "output-error" && typeof part.errorText === "string"))
+      );
+    default:
+      return false;
+  }
 }
 
 function isTranscript(value: unknown): value is Transcript {
@@ -25,7 +66,7 @@ function isTranscript(value: unknown): value is Transcript {
     value.message.role === "assistant" &&
     typeof value.message.id === "string" &&
     Array.isArray(value.message.parts) &&
-    value.message.parts.every(isRecord)
+    value.message.parts.every(isChildPart)
   );
 }
 
@@ -48,10 +89,12 @@ function getTranscript(tool: Tool, parts: UIMessage["parts"]) {
   }
 }
 
-function status(tool: Tool) {
+function status(tool: Tool | ChildTool) {
   switch (tool.state) {
     case "output-available":
-      return tool.preliminary ? "Running" : "Completed";
+      return "preliminary" in tool && tool.preliminary
+        ? "Running"
+        : "Completed";
     case "input-available":
     case "input-streaming":
       return "Running";
@@ -62,7 +105,7 @@ function status(tool: Tool) {
   }
 }
 
-function ChildPart({ part }: { part: UIMessage["parts"][number] }) {
+function ChildPart({ part }: { part: Child }) {
   switch (part.type) {
     case "text":
       return <p className="whitespace-pre-wrap">{part.text}</p>;
@@ -82,14 +125,14 @@ function ChildPart({ part }: { part: UIMessage["parts"][number] }) {
           <pre className="whitespace-pre-wrap break-words text-xs">
             {JSON.stringify(part.input, null, 2)}
             {"\n"}
-            {part.errorText ?? JSON.stringify(part.output, null, 2)}
+            {part.state === "output-error" && part.errorText}
+            {part.state === "output-available" &&
+              JSON.stringify(part.output, null, 2)}
           </pre>
         </details>
       );
     case "data-handoff":
-      return isRecord(part.data) && typeof part.data.to === "string" ? (
-        <p>Handed off to {part.data.to}</p>
-      ) : null;
+      return <p>Handed off to {part.data.to}</p>;
     case "step-start":
       return <hr className="first:hidden" />;
     default:
