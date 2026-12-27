@@ -110,6 +110,9 @@ def _assistant_messages(
         elif isinstance(part, TextUIPart):
             text_chunks.append(part.text)
         elif isinstance(part, ToolUIPart):
+            if part.preliminary:
+                # Interrupted snapshots have no model-facing result.
+                continue
             tool_name = _get_tool_name(part)
             args = json.dumps(part.input) if part.input is not None else "{}"
             tool_calls.append(
@@ -155,7 +158,10 @@ def _assistant_messages(
 def _tool_result_content(output: Any) -> str:
     # A sub-agent transcript envelope is UI-only: send the model the result
     # it originally received, not the whole transcript.
-    output = unwrap_subagent_output(output)
+    result = unwrap_subagent_output(output)
+    if result is not output and isinstance(result, str):
+        return result
+    output = result
     return json.dumps(output) if output is not None else ""
 
 
@@ -224,8 +230,9 @@ def convert_to_openai_messages(
 
         elif msg.role == "assistant":
             assistant_msg, tool_msgs = _assistant_messages(msg.parts, include_reasoning)
-            result.append(assistant_msg)
-            result.extend(tool_msgs)
+            if assistant_msg["content"] is not None or "tool_calls" in assistant_msg:
+                result.append(assistant_msg)
+                result.extend(tool_msgs)
 
     return result
 

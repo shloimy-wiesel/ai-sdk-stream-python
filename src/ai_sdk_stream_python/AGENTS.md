@@ -13,6 +13,7 @@ Lifecycle state machine + typed event models that guarantee correct Vercel AI SD
 | `state.py` | Async dot-path key/value store | `StateStore` |
 | `collect.py` | Optional event recording for persistence | `StreamRecord`, `ToolCallRecord`, `SourceRecord`, `FileRecord`, `DataPartRecord` |
 | `types.py` (245 LOC) | Incoming request deserialization | `ChatRequest`, `UIMessage`, `MessagePart`, all `*UIPart` classes |
+| `testing.py` | Canned streams for trying a frontend without an LLM | `test_stream`, `test_stream_response`, `FakeToolCall` |
 | `contrib/openai.py` (433 LOC) | OpenAI adapter (duck-typed, no hard dep) | `consume_openai_stream`, `convert_to_openai_messages`, `ConsumeResult` |
 | `contrib/openai_agents.py` | OpenAI Agents SDK adapter (`[agents]` extra; duck-typed at runtime) | `consume_agent_stream`, `agent_tool_stream_handler`, `NestedAgentTranscripts` |
 
@@ -67,6 +68,8 @@ _finished: bool        # finish()/abort()/error() called?
 2. **Auto-error**: catches exceptions → `ctx.error(str(exc))`
 3. **GC-safe**: stores `asyncio.Task` reference on `self._task`
 
+A client disconnect only stops producers registered with `cancel_on_disconnect()` (the Agents adapter). Others keep running so `on_finish` sees the full response.
+
 ## EVENT ENCODING (`events.py`)
 
 - `BaseEvent.encode()` → `"data: " + model_dump_json(exclude_none=True) + "\n\n"`
@@ -108,11 +111,13 @@ All models use `ConfigDict(extra="allow")` for forward-compatibility.
 - `consume_agent_stream(result, ctx)` iterates `RunResultStreaming.stream_events()`; meant to run inside `ctx.run()`. Does NOT call `ctx.finish()`.
 - Tool parts keyed by SDK `call_id` (parallel-safe). Hosted tools (`web_search_call`, `mcp_call`, …) are completed immediately from the call item.
 - SDK has no tool-error flag — `detect_tool_error` hook; default matches exception outputs + `SDK_DEFAULT_TOOL_ERROR`.
-- `consume_agent_stream` opens a tool part from the raw `response.output_item.done` `function_call` item (the SDK queues `tool_called` only *after* the step's tools return, so a card built from it alone appears already finished); `opened_tools` keeps `tool_called` from opening a second one. Hosted types are left to `tool_called`, which resolves them inline.
+- `consume_agent_stream` opens a tool part from the raw `response.output_item.done` `function_call` item (the SDK queues `tool_called` only *after* the step's tools return, so a card built from it alone appears already finished); `ctx.has_open_tool_call()` keeps `tool_called` from opening a second one. Hosted types are left to `tool_called`, which resolves them inline.
 - `agent_tool_stream_handler(ctx)` → `as_tool(on_stream=...)`. Nested runs never write text; default = whole-item reasoning notes, `nested_tool_calls=True` = own tool parts.
-- `NestedAgentTranscripts(ctx)` — opt-in: `.on_stream` for `as_tool`, `nested=` for `consume_agent_stream`. State keyed by parent `call_id`; child item ids scoped per call *and* per model response (`response.created` resets — Chat Completions reuses `__fake_id__`). Publishes `{"kind": "subagent", "version": 1, "agentName", "message": {id, role, parts}}` as preliminary outputs (throttled via `loop.call_later`, buffered until `_parent_started`); `_finalize` on the parent `tool_output` sends the final envelope + `result`; on failure it sends `tool-output-error` plus a `data-subagent-transcript` part (the client drops `output` on error). `unwrap_subagent_output` strips the envelope back to `result` for model input (`convert_to_openai_messages` uses it). Calls with `__fake_id__` are unroutable. Callback exceptions fail the card and are re-raised from `consume_agent_stream`; errors from never-opened runs are only logged. `close()` (in its `finally`) fails still-open cards and clears state; `_open()` re-arms the instance for the next run.
+- `NestedAgentTranscripts(ctx)` — opt-in: `.on_stream` for `as_tool`, `nested=` for `consume_agent_stream`. State keyed by the SDK's originating call object (`_Origin`), since a deeper agent can repeat a `call_id`; child item ids scoped per call *and* per model response (`response.created` resets — Chat Completions reuses `__fake_id__`). Publishes `{"kind": "subagent", "version": 1, "agentName", "message": {id, role, parts}}` as preliminary outputs (throttled via `loop.call_later`, buffered until `_parent_started`); `_finalize` on the parent `tool_output` sends the final envelope + `result`; on failure it sends `tool-output-error` plus a `data-subagent-transcript` part (the client drops `output` on error). `unwrap_subagent_output` strips the envelope back to `result` for model input (`convert_to_openai_messages` uses it). Calls with `__fake_id__` are unroutable. Callback exceptions fail the card and are re-raised from `consume_agent_stream`; errors from never-opened runs are only logged. `_end(run)` (in the consumer's `finally`) fails that run's open cards; `close()` abandons every run; `_open()` re-arms the instance for the next run.
+- `_AgentTools` (in `ctx._adapter_state`, never `ctx.store`) is shared by all consumers and callbacks of one context. Each `consume_agent_stream` owns a `_Run`, so concurrent runs close only their own cards. An approval interruption moves the run to `paused`: `ctx.finish()` leaves its cards pending, while abort, error, disconnect and cancellation fail them. A resumed run adopts the paused one, or reopens the cards from `result.new_items` on a new context.
+- `with_custom_tool_errors(tool)` marks `CustomTool` exceptions, which the SDK otherwise turns into plain text.
 - On cancellation / external `ctx` finish → `result.cancel()`.
-- SDK types imported only under `TYPE_CHECKING`; `openai-agents` is in the `dev` group so pyright/tests resolve it.
+- Keep SDK annotations under `TYPE_CHECKING`. `_handoff_names()` imports `Handoff` lazily for configured handoffs so it can use the SDK's default naming rules. Verify the adapter imports without `openai-agents` installed.
 
 ## CONVENTIONS (THIS PACKAGE)
 

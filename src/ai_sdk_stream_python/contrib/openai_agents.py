@@ -25,38 +25,9 @@ Install with the ``agents`` extra::
     pip install "ai-sdk-stream-python[agents]"
 
 The ``openai-agents`` package is only needed for building the agents; this
-module reads events by duck typing and never imports it at runtime.
+module only imports it lazily to resolve configured handoff names.
 
-Usage::
-
-    from agents import Agent, Runner
-    from ai_sdk_stream_python import StreamContext
-    from ai_sdk_stream_python.contrib.openai_agents import (
-        agent_tool_stream_handler,
-        consume_agent_stream,
-    )
-
-
-    @app.post("/chat")
-    async def chat(request: ChatRequest) -> StreamingResponse:
-        ctx = StreamContext()
-        researcher_tool = researcher.as_tool(
-            tool_name="research",
-            tool_description="Research a topic",
-            on_stream=agent_tool_stream_handler(ctx),
-        )
-        agent = Agent(name="Assistant", tools=[researcher_tool])
-
-        async def work(ctx: StreamContext) -> None:
-            result = Runner.run_streamed(agent, request.messages[-1].text)
-            await consume_agent_stream(result, ctx)
-
-        await ctx.run(work)
-        return StreamingResponse(
-            ctx.stream(),
-            media_type="text/event-stream",
-            headers=ctx.response_headers,
-        )
+See the README's OpenAI Agents SDK section for a FastAPI endpoint example.
 
 ``consume_agent_stream`` does **not** call ``ctx.finish()``; use it inside
 ``ctx.run(...)`` (which finishes, and turns exceptions into ``error`` events)
@@ -66,21 +37,35 @@ or finish the context yourself.
 from __future__ import annotations
 
 import asyncio
-import copy
 import inspect
 import json
 import logging
-from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+import re
+from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass, field, replace
+from typing import TYPE_CHECKING, Any, TypeVar
 
+from pydantic_core import PydanticSerializationError, to_jsonable_python
+
+from .._ids import _make_id
+from ..collect import DataPartRecord
 from ..context import StreamContext
-from ..events import DataEvent
+from ..types import (
+    DataUIPart,
+    MessagePart,
+    ReasoningUIPart,
+    StepStartUIPart,
+    TextUIPart,
+    ToolUIPart,
+    UIMessage,
+)
 
 if TYPE_CHECKING:
-    from agents import AgentToolStreamEvent, RunResultStreaming
+    from agents import AgentToolStreamEvent, CustomTool, RunResultStreaming
     from agents.items import ToolCallOutputItem
     from agents.stream_events import RunItemStreamEvent
+    from agents.tool import CustomToolCustomDataContext
+    from agents.tool_context import ToolContext
 
 logger = logging.getLogger(__name__)
 
@@ -94,6 +79,8 @@ ToolErrorDetector = Callable[["ToolCallOutputItem"], "str | None"]
 #: Text returned by the SDK's ``default_tool_error_function`` when a function
 #: tool raises.  The SDK reports tool failures as ordinary string outputs.
 SDK_DEFAULT_TOOL_ERROR = "An error occurred while running the tool. Please try again."
+_SDK_REJECTION = "Tool execution was not approved."
+_SDK_TIMEOUT = re.compile(r"Tool '[^']+' timed out after [\d.e+-]+ seconds\.")
 
 _MCP_EVENTS = frozenset(
     {"mcp_list_tools", "mcp_approval_requested", "mcp_approval_response"}
@@ -141,6 +128,21 @@ def _tool_input(raw: Any) -> dict[str, Any]:
     args = _get(raw, "arguments")
     if args is None:
         args = _get(raw, "input")
+    if args is None:
+        actions = _get(raw, "actions")
+        if actions is not None:
+            return {"actions": [_dump(action) for action in actions]}
+        args = _dump(_get(raw, "action"))
+    if args is None:
+        args = _dump(_get(raw, "operation"))
+    if args is None:
+        # Hosted tools report their input directly on the completed item,
+        # including when the provider failed to produce any results.
+        return {
+            key: value
+            for key in ("queries", "code")
+            if (value := _get(raw, key)) is not None
+        }
     if isinstance(args, dict):
         return args
     if isinstance(args, str) and args:
@@ -166,12 +168,55 @@ def _message_text(raw: Any) -> str:
     )
 
 
+_CUSTOM_FAILED = "_ai_sdk_stream_custom_tool_failed"
+
+
+def with_custom_tool_errors(tool: CustomTool) -> CustomTool:
+    """Return a copy that records raised exceptions in SDK-only custom data.
+
+    The SDK converts both an exception and a successful return into plain
+    text for CustomTool. Mark the invocation before that distinction is lost.
+    """
+
+    async def invoke(context: ToolContext[Any], text: str) -> Any:
+        try:
+            value = tool.on_invoke_tool(context, text)
+            return await value if inspect.isawaitable(value) else value
+        except Exception:
+            setattr(context, _CUSTOM_FAILED, True)
+            raise
+
+    async def extract(data: CustomToolCustomDataContext) -> Mapping[str, Any] | None:
+        metadata = None
+        if tool.custom_data_extractor is not None:
+            value = tool.custom_data_extractor(data)
+            metadata = await value if inspect.isawaitable(value) else value
+        if getattr(data.tool_context, _CUSTOM_FAILED, False):
+            return {**(metadata or {}), _CUSTOM_FAILED: True}
+        return metadata
+
+    return replace(tool, on_invoke_tool=invoke, custom_data_extractor=extract)
+
+
 def _default_tool_error(item: ToolCallOutputItem) -> str | None:
     output = item.output
+    if _get(_get(item, "custom_data"), _CUSTOM_FAILED):
+        return str(output) or "Custom tool failed"
     if isinstance(output, BaseException):
         return str(output) or type(output).__name__
-    if output == SDK_DEFAULT_TOOL_ERROR:
-        return output
+    if isinstance(output, str):
+        if output in (SDK_DEFAULT_TOOL_ERROR, _SDK_REJECTION) or _SDK_TIMEOUT.fullmatch(
+            output
+        ):
+            return output
+        # Older SDK versions appended internal exception details.
+        if output.startswith(
+            (
+                f"{SDK_DEFAULT_TOOL_ERROR} Error: ",
+                "An error occurred while parsing tool arguments. Please try again with valid JSON. Error: ",
+            )
+        ):
+            return SDK_DEFAULT_TOOL_ERROR
     return None
 
 
@@ -190,8 +235,17 @@ async def _write_note(ctx: StreamContext[Any], note: str) -> None:
     await ctx.write_reasoning(f"{sep}{note}")
 
 
-#: ``(error, output)`` — *output* is meaningful only when *error* is ``None``.
-_ToolResult = tuple[str | None, Any]
+@dataclass(frozen=True)
+class _ToolSuccess:
+    output: Any
+
+
+@dataclass(frozen=True)
+class _ToolFailure:
+    error: str
+
+
+_ToolResult = _ToolSuccess | _ToolFailure
 
 
 def _hosted_result(raw: Any) -> _ToolResult | None:
@@ -200,25 +254,49 @@ def _hosted_result(raw: Any) -> _ToolResult | None:
         return None
     error = _get(raw, "error")
     if error:
-        return str(error), None
+        return _ToolFailure(str(error))
+    status = _get(raw, "status")
+    if status in ("failed", "cancelled", "incomplete"):
+        return _ToolFailure(f"Hosted tool {status}")
     output = _get(raw, "output")
-    return None, output if output is not None else _dump(raw)
+    return _ToolSuccess(output if output is not None else _dump(raw))
 
 
 def _output_result(item: Any, detect: ToolErrorDetector) -> _ToolResult:
     """Result of a ``tool_output`` item, classified by *detect*."""
+    raw = item.raw_item
+    status = _get(raw, "status")
+    if _get(raw, "type") == "shell_call_output":
+        # The executor itself can complete even when a command timed out.
+        # Preserve the SDK's rendered partial output, including earlier commands.
+        for entry in _get(raw, "output") or ():
+            outcome = _get(entry, "outcome")
+            if _get(outcome, "type") == "timeout":
+                return _ToolFailure(f"Shell timeout: {item.output}".rstrip())
+            if _get(outcome, "exit_code") not in (None, 0):
+                return _ToolFailure(str(item.output) or "Shell command failed")
+    if status in ("failed", "cancelled", "incomplete"):
+        return _ToolFailure(str(_get(raw, "output") or f"Tool {status}"))
+    if _get(raw, "type") == "tool_search_output":
+        return _ToolSuccess(to_jsonable_python(_get(raw, "tools", [])))
     error = detect(item)
-    return (error, None) if error is not None else (None, item.output)
+    if error is not None:
+        return _ToolFailure(error)
+    try:
+        return _ToolSuccess(to_jsonable_python(item.output))
+    except (PydanticSerializationError, ValueError):
+        # The SDK keeps the Python return object on the item but provides
+        # its model-facing representation on the raw function call output.
+        return _ToolSuccess(to_jsonable_python(_get(item.raw_item, "output")))
 
 
 async def _resolve_tool(
     ctx: StreamContext[Any], call_id: str, result: _ToolResult
 ) -> None:
-    error, output = result
-    if error is not None:
-        await ctx.fail_tool_call(call_id, error)
+    if isinstance(result, _ToolFailure):
+        await ctx.fail_tool_call(call_id, result.error)
     else:
-        await ctx.complete_tool_call(call_id, output)
+        await ctx.complete_tool_call(call_id, result.output)
 
 
 def _reasoning_delta_key(data: Any) -> tuple[Any, ...]:
@@ -231,11 +309,522 @@ def _reasoning_delta_key(data: Any) -> tuple[Any, ...]:
     )
 
 
-async def _begin_tool(ctx: StreamContext[Any], item: Any) -> str:
+@dataclass(frozen=True)
+class _Delta:
+    item_id: str
+    text: str = ""
+    reasoning: str = ""
+    key: tuple[Any, ...] = ()
+
+
+def _raw_delta(data: Any) -> _Delta | None:
+    """Normalize Responses and Chat Completions deltas for either UI scope."""
+    kind = _get(data, "type")
+    if kind == "response.output_text.delta":
+        return _Delta(_get(data, "item_id"), text=_get(data, "delta"))
+    if kind in (
+        "response.reasoning_text.delta",
+        "response.reasoning_summary_text.delta",
+    ):
+        return _Delta(
+            _get(data, "item_id"),
+            reasoning=_get(data, "delta"),
+            key=_reasoning_delta_key(data),
+        )
+    choices = _get(data, "choices")
+    if (
+        kind
+        and kind != "chat.completion.chunk"
+        and not choices
+        and not _get(data, "reasoning_content")
+    ):
+        return None
+    delta = _get(choices[0], "delta") if choices else _get(data, "delta", data)
+    return _Delta(
+        "chat",
+        reasoning=_get(delta, "reasoning_content")
+        or _get(data, "reasoning_content")
+        or "",
+        text=_get(delta, "content") or "",
+        key=("chat",),
+    )
+
+
+_ACTIVE_TOOLS = "openai_agents"
+
+
+@dataclass(frozen=True)
+class _RunUpdate:
+    """Interpret SDK run items once for all three renderers."""
+
+    name: str
+    item: Any
+    call_id: str
+    tool_name: str | None = None
+    is_output: bool = False
+    handoff: dict[str, str | None] | None = None
+
+    @property
+    def note(self) -> str:
+        if self.tool_name:
+            return f"Calling {self.tool_name}"
+        if self.handoff:
+            return f"Handing off to {self.handoff['to'] or 'another agent'}"
+        if self.name == "message_output_created":
+            return _message_text(self.item.raw_item)
+        return ""
+
+
+@dataclass
+class _RunItems:
+    """Normalize run items, pairing tool discovery requests and responses."""
+
+    searches: set[str] = field(default_factory=set)
+
+    def interpret(self, event: Any) -> _RunUpdate:
+        name, item = self._normalize(event)
+        call_id = _call_id(_get(item, "raw_item")) or ""
+        if name == "tool_called":
+            return _RunUpdate(name, item, call_id, tool_name=_tool_name(item))
+        if name == "tool_output":
+            return _RunUpdate(name, item, call_id, is_output=True)
+        if name == "handoff_occured":
+            return _RunUpdate(
+                name,
+                item,
+                call_id,
+                handoff={
+                    "from": _get(_get(item, "source_agent"), "name"),
+                    "to": _get(_get(item, "target_agent"), "name"),
+                },
+            )
+        return _RunUpdate(name, item, call_id)
+
+    def _normalize(self, event: Any) -> tuple[str, Any]:
+        name, item = event.name, event.item
+        if name == "tool_search_called":
+            raw = _dump(item.raw_item)
+            call_id = _call_id(raw) or _make_id()
+            self.searches.add(call_id)
+            return "tool_called", _SearchItem({**raw, "call_id": call_id})
+        if name == "tool_search_output_created":
+            raw = _dump(item.raw_item)
+            call_id = _get(raw, "call_id")
+            # Server-side search can omit call_id on both items. Their item
+            # IDs differ; only one outstanding search can be paired safely.
+            if not call_id and len(self.searches) == 1:
+                call_id = next(iter(self.searches))
+            if call_id in self.searches:
+                self.searches.remove(call_id)
+                return "tool_output", _SearchItem({**raw, "call_id": call_id})
+            logger.warning("Ignoring unmatched tool search result %r", call_id)
+        return name, item
+
+
+@dataclass
+class _SearchItem:
+    raw_item: dict[str, Any]
+    tool_name: str = "tool_search"
+
+
+def _executing_calls(result: Any) -> list[Any]:
+    """
+    Top-level call objects a resumed run is executing.
+
+    The SDK can rebuild call objects on resume without emitting them again, and
+    has no public accessor for the rebuilt ones. Without this attribute callers
+    fall back to comparing signatures.
+    """
+    processed = _get(_get(result, "_state"), "_last_processed_response")
+    return [_get(run, "tool_call") for run in _get(processed, "functions") or ()]
+
+
+def _unanswered_calls(result: Any) -> dict[str, Any]:
+    """Tool call items restored with a resumed run that have no output yet."""
+    calls: dict[str, Any] = {}
+    for item in _get(result, "new_items") or ():
+        call_id = _call_id(_get(item, "raw_item"))
+        if not call_id:
+            continue
+        if _get(item, "type") == "tool_call_item":
+            calls[call_id] = item
+        elif _get(item, "type") == "tool_call_output_item":
+            calls.pop(call_id, None)
+    return calls
+
+
+def _restored_call(result: Any, provider_id: str) -> Any:
+    """The latest tool call item with this ID, whatever its tool type."""
+    return next(
+        (
+            item
+            for item in reversed(_get(result, "new_items") or ())
+            if _get(item, "type") == "tool_call_item"
+            and _call_id(_get(item, "raw_item")) == provider_id
+        ),
+        None,
+    )
+
+
+@dataclass(eq=False)
+class _Origin:
+    """An SDK call and its execution copies share one set of child cards."""
+
+    raw: Any
+    owner: _Run | None = None
+    aliases: list[Any] = field(default_factory=list)
+    # Child call ID → open cards, oldest first.
+    calls: dict[str, list[str]] = field(default_factory=dict)
+    items: _RunItems = field(default_factory=_RunItems)
+    resumable: bool = False
+    retired: bool = False
+    provisional: bool = False
+    observed: bool = False
+
+    @property
+    def call_id(self) -> str:
+        return _get(self.raw, "call_id")
+
+    def approval(self, local_id: str) -> Any:
+        return self.owner.approvals.get(local_id) if self.owner else None
+
+    def flat_id(self, local_id: str) -> str:
+        # A fresh request knows the two provider IDs, but not a previous
+        # request's UUIDs. Include the length to keep the pair unambiguous.
+        return f"flat:{len(self.call_id)}:{self.call_id}:{local_id}"
+
+    def retire(self) -> None:
+        self.owner = None
+        self.retired = True
+        self.resumable = False
+        self.calls.clear()
+        self.items.searches.clear()
+
+
+_Callback = Callable[["AgentToolStreamEvent"], Awaitable[None]]
+
+
+@dataclass(eq=False)
+class _Run:
+    """One ``consume_agent_stream`` call and the top-level cards it owns."""
+
+    result: Any
+    # Provider IDs of its calls, and wire IDs of their unresolved cards.
+    calls: set[str] = field(default_factory=set)
+    pending: set[str] = field(default_factory=set)
+    items: _RunItems = field(default_factory=_RunItems)
+    deferred: list[tuple[_Callback, AgentToolStreamEvent]] = field(default_factory=list)
+    callback_error: Exception | None = None
+    unregister_pause: Callable[[], None] | None = None
+    approvals: dict[str, Any] = field(default_factory=dict)
+    usage_key: object = field(default_factory=object)
+
+    def track(self, provider_id: str, wire_id: str) -> None:
+        self.calls.add(provider_id)
+        self.pending.add(wire_id)
+
+    def end_pause(self) -> None:
+        if self.unregister_pause is not None:
+            self.unregister_pause()
+            self.unregister_pause = None
+
+
+@dataclass
+class _AgentTools:
+    """Request-local tool state shared by the consumers and callbacks."""
+
+    active: list[_Run] = field(default_factory=list)
+    paused: list[_Run] = field(default_factory=list)
+    # Flat callbacks also work without a consumer, so only reject after one.
+    started: bool = False
+    # Unresolved flat child cards.
+    pending: set[str] = field(default_factory=set)
+    callback_error: Exception | None = None
+    origins: dict[int, _Origin] = field(default_factory=dict)
+    parents: dict[str, _Origin] = field(default_factory=dict)
+    unrouted: set[str] = field(default_factory=set)
+    usage: dict[object, Any] = field(default_factory=dict)
+
+    @property
+    def idle(self) -> bool:
+        return not self.active and not self.paused
+
+    def open(self, result: RunResultStreaming) -> _Run:
+        self.started = True
+        run = _Run(result)
+        # A fresh run has no restored items and leaves paused runs alone.
+        items = _get(result, "new_items")
+        restored = {_call_id(_get(item, "raw_item")) for item in items or ()}
+        interruptions = _get(_get(result, "_state"), "get_interruptions")
+        if items and interruptions is not None:
+            for approval in interruptions():
+                if local_id := _call_id(approval.raw_item):
+                    run.approvals[local_id] = approval
+        for paused in list(self.paused):
+            if items is None or not paused.calls or paused.calls & restored:
+                self.paused.remove(paused)
+                paused.end_pause()
+                run.usage_key = paused.usage_key
+                run.calls |= paused.calls
+                run.pending |= paused.pending
+                run.deferred.extend(paused.deferred)
+                run.items.searches.update(paused.items.searches)
+                for invocation in set(self.origins.values()):
+                    if invocation.owner is paused:
+                        invocation.owner = run
+                        invocation.resumable = bool(invocation.calls)
+                for item in items or ():
+                    raw = _get(item, "raw_item")
+                    if _get(item, "type") != "tool_call_item":
+                        continue
+                    original = self.parents.get(_get(raw, "call_id"))
+                    if (
+                        original
+                        and original.owner is run
+                        and _same_call(original.raw, raw)
+                    ):
+                        # RunState.from_string recreates even the historical items.
+                        if id(raw) not in self.origins:
+                            self.alias(original, raw)
+                        original.resumable = True
+        self.active.append(run)
+        self.bind_executing_calls(run)
+        return run
+
+    def pause(self, run: _Run, unregister: Callable[[], None]) -> None:
+        self.active.remove(run)
+        self.paused.append(run)
+        run.unregister_pause = unregister
+
+    async def replay(self, run: _Run) -> None:
+        deferred, run.deferred = run.deferred, []
+        for callback, payload in deferred:
+            await callback(payload)
+
+    def alias(self, invocation: _Origin, call: Any) -> None:
+        # Retain copies to prevent reuse of their Python object IDs.
+        invocation.aliases.append(call)
+        self.origins[id(call)] = invocation
+
+    def remember_parent(
+        self,
+        run: _Run,
+        call: Any,
+        *,
+        provisional: bool = False,
+        announcement: bool = False,
+        restored: bool = False,
+    ) -> _Origin:
+        """Return the single origin used by both flat and transcript callbacks."""
+        parent = self.parents.get(_get(call, "call_id"))
+        # response.completed is the execution input and can replace a
+        # provisional output_item.done. An SDK tool_called announcement
+        # can be a copy; it must not replace an already active invocation.
+        if (
+            parent is not None
+            and parent.owner is run
+            and (not parent.provisional or provisional or parent.observed)
+        ):
+            if id(call) not in self.origins and _same_call(parent.raw, call):
+                self.alias(parent, call)
+            if not provisional:
+                parent.provisional = False
+            return parent
+        invocation = self.origins.get(id(call))
+        if invocation is None and (announcement or restored):
+            # Without a raw response the SDK may announce a copy after the
+            # child has already streamed. Never guess between identical calls.
+            matches = {
+                entry
+                for entry in self.origins.values()
+                if entry.observed
+                and not entry.retired
+                and entry.owner in (None, run)
+                and _same_call(entry.raw, call)
+            }
+            if len(matches) == 1:
+                invocation = matches.pop()
+                self.alias(invocation, call)
+        if invocation is None or invocation.retired:
+            # A model may emit the same object again as a new invocation.
+            invocation = self.origins[id(call)] = _Origin(call)
+        invocation.owner = run
+        invocation.provisional = provisional
+        invocation.resumable = (restored or announcement) and not invocation.observed
+        self.parents[invocation.call_id] = invocation
+        return invocation
+
+    def bind_executing_calls(self, run: _Run) -> None:
+        # A deeper agent can repeat a paused parent's entire signature. Reserve
+        # the parent's execution object before matching outstanding flat cards.
+        for raw in _executing_calls(run.result):
+            parent = self.parents.get(_get(raw, "call_id"))
+            if (
+                parent is not None
+                and parent.owner is run
+                and _same_call(parent.raw, raw)
+            ):
+                if id(raw) not in self.origins:
+                    self.alias(parent, raw)
+                parent.resumable = False
+
+    def admit(
+        self, payload: AgentToolStreamEvent, callback: _Callback
+    ) -> _Origin | None:
+        """Match exact SDK identities first, then unambiguous restored calls."""
+        call = payload.get("tool_call")
+        call_id = _get(call, "call_id")
+        if self.started and self.idle:
+            return None
+        if not call_id or call_id == _FAKE_CALL_ID:
+            agent = _get(payload.get("agent"), "name") or "agent"
+            if agent not in self.unrouted:
+                self.unrouted.add(agent)
+                logger.warning(
+                    "Dropping nested events from %r: no unique originating tool call id",
+                    agent,
+                )
+            return None
+        if id(call) not in self.origins:
+            for run in self.active:
+                self.bind_executing_calls(run)
+        invocation = self.origins.get(id(call))
+        if invocation is not None and invocation.retired:
+            return None
+        paused = next(
+            (
+                r
+                for r in self.paused
+                if call_id in r.calls
+                or (invocation is not None and invocation.owner is r)
+            ),
+            None,
+        )
+        if not self.active and len(self.paused) == 1:
+            paused = self.paused[0]
+        if paused is not None:
+            # Runner.run_streamed can start delivering events before the
+            # resumed consumer can inspect its restored RunState.
+            paused.deferred.append((callback, payload))
+            return None
+        if invocation is None:
+            candidates = {
+                entry
+                for entry in self.origins.values()
+                if entry.resumable
+                and entry.owner in self.active
+                and _same_call(entry.raw, call)
+            }
+            if len(candidates) == 1:
+                invocation = candidates.pop()
+                self.alias(invocation, call)
+            else:
+                invocation = self.origins[id(call)] = _Origin(call)
+        if invocation.owner is None and len(self.active) == 1:
+            invocation.owner = self.active[0]
+        invocation.resumable = False
+        invocation.observed = True
+        return invocation
+
+    def finish_parent(self, run: _Run, provider_id: str, wire_id: str) -> None:
+        run.pending.discard(wire_id)
+        run.calls.discard(provider_id)
+        if parent := self.parents.pop(provider_id, None):
+            for children in parent.calls.values():
+                run.pending.update(children)
+            parent.retire()
+
+    async def finish_handoff(
+        self, ctx: StreamContext[Any], run: _Run, provider_id: str, output: Any
+    ) -> bool:
+        wire_id = ctx.current_tool_call_id(provider_id)
+        if wire_id not in run.pending:
+            return False
+        await ctx.complete_tool_call(wire_id, output)
+        self.finish_parent(run, provider_id, wire_id)
+        return True
+
+    async def apply_flat(
+        self,
+        ctx: StreamContext[Any],
+        invocation: _Origin,
+        update: _RunUpdate,
+        detect: ToolErrorDetector,
+    ) -> None:
+        local_id = update.call_id
+        try:
+            call = update.item if update.tool_name else invocation.approval(local_id)
+            if call and (update.tool_name or local_id not in invocation.calls):
+                requested = invocation.flat_id(local_id)
+                if ctx.has_open_tool_call(ctx.current_tool_call_id(requested)):
+                    requested = _make_id()
+                wire_id = await _begin_tool(ctx, call, requested)
+                if ctx.has_open_tool_call(wire_id):
+                    invocation.calls.setdefault(local_id, []).append(wire_id)
+                    self.pending.add(wire_id)
+            if update.is_output and (cards := invocation.calls.get(local_id)):
+                wire_id = cards.pop(0)
+                await _resolve_tool(ctx, wire_id, _output_result(update.item, detect))
+                self.pending.discard(wire_id)
+                if not cards:
+                    del invocation.calls[local_id]
+        except Exception as exc:
+            # The SDK logs and swallows callback failures. Surface the
+            # original exception to the consumer before parent success.
+            if invocation.owner is not None:
+                invocation.owner.callback_error = exc
+            else:
+                self.callback_error = exc
+            raise
+
+    def raise_pending(self, run: _Run) -> None:
+        if run.callback_error is not None:
+            raise run.callback_error
+        if self.callback_error is not None:
+            raise self.callback_error
+
+    def close(self, ctx: StreamContext[Any], run: _Run, *, fail: bool = True) -> None:
+        """End *run*, leaving cards of other runs on this context alone.
+
+        ``fail=False`` keeps its cards pending, for an approval that a later
+        request will answer.
+        """
+        for runs in (self.active, self.paused):
+            if run in runs:
+                runs.remove(run)
+        run.end_pause()
+        cards = set(run.pending)
+        run.pending.clear()
+        if self.idle:
+            cards |= self.pending
+        for invocation in set(self.origins.values()):
+            if self.idle or invocation.owner is run:
+                for children in invocation.calls.values():
+                    cards.update(children)
+                invocation.retire()
+        self.pending -= cards
+        if fail and not ctx.is_finished:
+            for call_id in cards:
+                if ctx.has_open_tool_call(call_id):
+                    ctx.fail_tool_call_nowait(call_id, "Tool run did not complete")
+        for provider_id in run.calls:
+            self.parents.pop(provider_id, None)
+        if self.idle:
+            self.parents.clear()
+            self.callback_error = None
+
+
+def _active_tools(ctx: StreamContext[Any]) -> _AgentTools:
+    return ctx._adapter_state.setdefault(_ACTIVE_TOOLS, _AgentTools())
+
+
+async def _begin_tool(
+    ctx: StreamContext[Any], item: Any, call_id: str | None = None
+) -> str:
     """Emit a tool part for a ``tool_called`` item; return its ``toolCallId``."""
     raw = item.raw_item
     handle = await ctx.begin_tool_call(
-        _tool_name(item), _tool_input(raw), tool_call_id=_call_id(raw)
+        _tool_name(item), _tool_input(raw), tool_call_id=call_id or _call_id(raw)
     )
     result = _hosted_result(raw)
     if result is not None:
@@ -243,47 +832,69 @@ async def _begin_tool(ctx: StreamContext[Any], item: Any) -> str:
     return handle.toolCallId
 
 
-async def _begin_raw_tool(ctx: StreamContext[Any], raw: Any) -> str | None:
-    """Emit a tool part for a raw output item the SDK is about to execute.
+def _handoff_names(agent: Any) -> set[str]:
+    """Resolve both Agent and Handoff entries using the SDK's naming rules."""
+    handoffs = _get(agent, "handoffs")
+    if not handoffs:
+        return set()
+    from agents import Handoff
 
-    Returns the ``toolCallId``, or ``None`` when the item is not such a call
-    (or carries no id to key the part by).
-    """
-    if _get(raw, "type") not in _RUN_TOOL_CALL_TYPES:
-        return None
-    call_id = _call_id(raw)
-    if call_id is None:
-        return None
-    handle = await ctx.begin_tool_call(
-        _get(raw, "name") or "tool", _tool_input(raw), tool_call_id=call_id
+    return {
+        h.tool_name if isinstance(h, Handoff) else Handoff.default_tool_name(h)
+        for h in handoffs
+    }
+
+
+@dataclass(frozen=True)
+class _RawUpdate:
+    """Shared interpretation of provider events for both UI scopes."""
+
+    delta: _Delta | None = None
+    new_response: bool = False
+    reasoning: Any = None
+    calls: tuple[Any, ...] = ()
+    completed: bool = False
+    flush: bool = False
+
+
+def _raw_update(data: Any) -> _RawUpdate:
+    kind = _get(data, "type")
+    if kind == "response.created":
+        return _RawUpdate(new_response=True)
+    if kind == "response.output_item.done":
+        item = _get(data, "item")
+        if _get(item, "type") == "reasoning":
+            return _RawUpdate(reasoning=item, flush=True)
+        items = [item]
+    elif kind == "response.completed":
+        items = _get(_get(data, "response"), "output") or []
+    else:
+        return _RawUpdate(delta=_raw_delta(data))
+    return _RawUpdate(
+        calls=tuple(raw for raw in items if _get(raw, "type") in _RUN_TOOL_CALL_TYPES),
+        completed=kind == "response.completed",
+        flush=True,
     )
-    return handle.toolCallId
 
 
-async def _end_tool(
-    ctx: StreamContext[Any], item: Any, detect_tool_error: ToolErrorDetector
-) -> None:
-    """Emit the output (or error) for a ``tool_output`` item."""
-    call_id = _call_id(item.raw_item)
-    if call_id is None:
-        return
-    await _resolve_tool(ctx, call_id, _output_result(item, detect_tool_error))
-
-
-async def _write_usage(ctx: StreamContext[Any], result: Any) -> None:
-    usage = getattr(getattr(result, "context_wrapper", None), "usage", None)
+async def _write_usage(ctx: StreamContext[Any], tools: _AgentTools, run: _Run) -> None:
+    usage = _get(_get(run.result, "context_wrapper"), "usage")
     if usage is None:
         return
-    output_tokens = getattr(usage, "output_tokens", None)
-    details = getattr(usage, "output_tokens_details", None)
-    reasoning_tokens = getattr(details, "reasoning_tokens", None)
-    answer_tokens = output_tokens
-    if output_tokens is not None and reasoning_tokens:
-        answer_tokens = output_tokens - reasoning_tokens
+    # SDK usage is cumulative on resume. Replace that run's contribution;
+    # independent consumers of this context each contribute once.
+    tools.usage[run.usage_key] = usage
+    totals = list(tools.usage.values())
+    prompt = [_get(u, "input_tokens") for u in totals]
+    output = [_get(u, "output_tokens") for u in totals]
+    reasoning = [
+        _get(_get(u, "output_tokens_details"), "reasoning_tokens") for u in totals
+    ]
+    reasoning_tokens = sum(n or 0 for n in reasoning)
     await ctx.set_usage(
-        prompt_tokens=getattr(usage, "input_tokens", None),
-        reasoning_tokens=reasoning_tokens,
-        answer_tokens=answer_tokens,
+        prompt_tokens=sum(prompt) if None not in prompt else None,
+        reasoning_tokens=reasoning_tokens if None not in reasoning else None,
+        answer_tokens=sum(output) - reasoning_tokens if None not in output else None,
     )
 
 
@@ -356,9 +967,8 @@ async def consume_agent_stream(
         ``(ToolCallOutputItem) -> str | None`` returning the error text when a
         tool output is a failure.  The SDK reports tool exceptions as ordinary
         outputs produced by the tool's ``failure_error_function``, so the
-        default only recognises exception objects and the SDK's default
-        failure message (:data:`SDK_DEFAULT_TOOL_ERROR`).  Supply your own
-        when you use a custom ``failure_error_function``.
+        default recognises exception objects and the SDK's standard failure,
+        timeout and rejection messages. Supply your own for custom messages.
     on_mcp_event:
         Called with ``(event, ctx)`` for MCP list-tools / approval run items,
         which are ignored by default.  May be sync or async.
@@ -373,102 +983,224 @@ async def consume_agent_stream(
     detect = detect_tool_error or _default_tool_error
     streamed_reasoning: set[str] = set()
     reasoning_key: tuple[Any, ...] | None = None
-    # Calls whose tool part was already opened from the raw item, so the later
-    # ``tool_called`` run item does not open a second one.
-    opened_tools: set[str] = set()
+    tools = _active_tools(ctx)
+    run = tools.open(result)
+    resolved: set[str] = set()
+    handoff_requests: dict[str, str] = {}
+    handoffs = _handoff_names(_get(result, "current_agent"))
+    failed = False
 
-    if nested is not None:
-        nested._open()
+    def close_tools(*, fail: bool = True) -> None:
+        if nested is not None and nested._ctx is ctx:
+            nested._end(run, fail=fail)
+        tools.close(ctx, run, fail=fail)
+
+    def stop() -> None:
+        # A hook may abort from the consumer task itself. Cancel the provider
+        # immediately, even when it won't produce another event.
+        if not result.is_complete:
+            result.cancel()
+        close_tools()
+
+    unregister = None
     try:
+        if nested is not None:
+            nested._open(ctx, tools, run)
+        unregister = ctx.cancel_on_disconnect(stop)
+        if ctx.is_finished or ctx.is_disconnected:
+            result.cancel()
+            return
+        # A resumed run does not announce its paused calls again. Reopen any
+        # card that belongs to an earlier request's stream.
+        for provider_id, item in _unanswered_calls(result).items():
+            raw = item.raw_item
+            if _get(raw, "type") not in _RUN_TOOL_CALL_TYPES or ctx.has_open_tool_call(
+                ctx.current_tool_call_id(provider_id)
+            ):
+                continue
+            run.track(provider_id, await _begin_tool(ctx, item))
+            origin = tools.remember_parent(run, raw, restored=True)
+            if nested is not None:
+                nested._parent_started(origin)
+        tools.bind_executing_calls(run)
+        await tools.replay(run)
         async for event in result.stream_events():
-            if ctx.is_finished:
-                result.cancel()
+            tools.raise_pending(run)
+            if ctx.is_finished or ctx.is_disconnected:
                 break
 
             if event.type == "raw_response_event":
-                data = event.data
-                if data.type == "response.output_text.delta":
-                    await ctx.write_text(data.delta)
+                update = _raw_update(event.data)
+                delta = update.delta
+                if delta is not None:
+                    if delta.reasoning:
+                        streamed_reasoning.add(delta.item_id)
+                        # Keep separate reasoning summary parts readable.
+                        sep = (
+                            "\n\n"
+                            if reasoning_key not in (None, delta.key)
+                            and ctx.current_reasoning_id is not None
+                            else ""
+                        )
+                        reasoning_key = delta.key
+                        await ctx.write_reasoning(sep + delta.reasoning)
+                    if delta.text:
+                        await ctx.write_text(delta.text)
+                elif update.new_response:
+                    streamed_reasoning.clear()
+                    resolved.clear()
+                    reasoning_key = None
                 elif (
-                    data.type == "response.reasoning_text.delta"
-                    or data.type == "response.reasoning_summary_text.delta"
-                ):
-                    streamed_reasoning.add(data.item_id)
-                    # Separate summary parts / items like the non-streamed
-                    # path (``_reasoning_summary``) does.
-                    key = _reasoning_delta_key(data)
-                    sep = (
-                        "\n\n"
-                        if reasoning_key not in (None, key)
-                        and ctx.current_reasoning_id is not None
-                        else ""
-                    )
-                    reasoning_key = key
-                    await ctx.write_reasoning(sep + data.delta)
-                elif (
-                    data.type == "response.output_item.done"
-                    and _get(data.item, "type") == "reasoning"
-                    and _get(data.item, "id") not in streamed_reasoning
+                    update.reasoning is not None
+                    and _get(update.reasoning, "id") not in streamed_reasoning
                 ):
                     # The SDK emits ``reasoning_item_created`` only after the
                     # turn's text has streamed, so write the summary here to
                     # keep reasoning ahead of the answer text.
-                    streamed_reasoning.add(_get(data.item, "id"))
-                    summary = _reasoning_summary(data.item)
+                    streamed_reasoning.add(_get(update.reasoning, "id"))
+                    summary = _reasoning_summary(update.reasoning)
                     if summary:
                         await ctx.write_reasoning(summary)
-                elif data.type == "response.output_item.done":
-                    # A call the SDK is about to run: show its card now, so it
-                    # is visible (and can take preliminary results) while the
-                    # tool works.  ``tool_called`` only arrives once it is done.
-                    call_id = await _begin_raw_tool(ctx, data.item)
-                    if call_id is not None:
-                        opened_tools.add(call_id)
+                elif update.calls:
+                    for raw in update.calls:
+                        provider_id = _call_id(raw)
+                        if _get(raw, "name") in handoffs:
+                            if provider_id:
+                                handoff_requests[provider_id] = _get(raw, "name")
+                            continue
+                        if not provider_id or provider_id in resolved:
+                            continue
+                        origin = tools.remember_parent(
+                            run, raw, provisional=not update.completed
+                        )
+                        if not ctx.has_open_tool_call(
+                            ctx.current_tool_call_id(provider_id)
+                        ):
+                            handle = await ctx.begin_tool_call(
+                                _get(raw, "name") or "tool",
+                                _tool_input(raw),
+                                tool_call_id=provider_id,
+                            )
+                            run.track(provider_id, handle.toolCallId)
                         if nested is not None:
-                            nested._parent_started(call_id)
+                            nested._parent_started(origin)
 
             elif event.type == "agent_updated_stream_event":
+                handoffs = _handoff_names(event.new_agent)
                 await ctx.new_step()
 
             elif event.type == "run_item_stream_event":
-                name, item = event.name, event.item
-                if name == "tool_called":
-                    if _call_id(item.raw_item) not in opened_tools:
+                change = run.items.interpret(event)
+                name, item = change.name, change.item
+                if change.tool_name:
+                    provider_id = change.call_id
+                    if not ctx.has_open_tool_call(
+                        ctx.current_tool_call_id(provider_id)
+                    ):
                         call_id = await _begin_tool(ctx, item)
+                        if not ctx.has_open_tool_call(call_id):  # hosted tool
+                            resolved.add(provider_id)
+                            continue
+                        resolved.discard(provider_id)
+                        run.track(provider_id, call_id)
+                    if _get(item.raw_item, "type") == "function_call":
+                        origin = tools.remember_parent(
+                            run, item.raw_item, announcement=True
+                        )
                         if nested is not None:
-                            nested._parent_started(call_id)
-                elif name == "tool_output":
-                    if nested is None or not await nested._finalize(item, detect):
-                        await _end_tool(ctx, item, detect)
+                            nested._parent_started(origin)
+                elif change.is_output:
+                    provider_id = change.call_id
+                    if not provider_id or provider_id in resolved:
+                        continue
+                    # The SDK reports a tool output for each unselected handoff.
+                    if provider_id in handoff_requests:
+                        handoff_requests.pop(provider_id)
+                        resolved.add(provider_id)
+                        continue
+                    call_id = ctx.current_tool_call_id(provider_id)
+                    # Approval resumes can supply only the output. The input is
+                    # on this context, or among the items restored by the SDK.
+                    if not ctx.has_open_tool_call(call_id):
+                        call = _restored_call(result, provider_id)
+                        if call is None:
+                            raise ValueError(
+                                f"Tool output without input for {call_id!r}"
+                            )
+                        call_id = await _begin_tool(ctx, call)
+                        if _get(call.raw_item, "type") == "function_call":
+                            origin = tools.remember_parent(
+                                run, call.raw_item, restored=True
+                            )
+                            if nested is not None:
+                                nested._parent_started(origin)
+                    run.track(provider_id, call_id)
+                    if nested is None or not nested._finalize(item, detect):
+                        await _resolve_tool(ctx, call_id, _output_result(item, detect))
+                    tools.finish_parent(run, provider_id, call_id)
+                    resolved.add(provider_id)
                 elif name == "reasoning_item_created":
                     raw = item.raw_item
                     if _get(raw, "id") not in streamed_reasoning:
                         summary = _reasoning_summary(raw)
                         if summary:
                             await ctx.write_reasoning(summary)
-                elif name == "handoff_occured":
+                elif name == "handoff_requested":
+                    handoff_requests[change.call_id] = _tool_name(item)
+                elif change.handoff:
+                    call_id = change.call_id
+                    handoff_requests.pop(call_id, None)
+                    if await tools.finish_handoff(
+                        ctx, run, call_id, _get(item.raw_item, "output")
+                    ):
+                        resolved.add(call_id)
                     if handoff_notes:
-                        target = getattr(item, "target_agent", None)
-                        target_name = getattr(target, "name", None) or "another agent"
-                        await _write_note(ctx, f"Handing off to {target_name}")
+                        await _write_note(ctx, change.note)
                 elif name in _MCP_EVENTS and on_mcp_event is not None:
                     await _maybe_await(on_mcp_event(event, ctx))
+                    if ctx.is_finished or ctx.is_disconnected:
+                        break
                 # message_output_created: already streamed via text deltas.
-                # handoff_requested: the handoff_occured note covers it.
+        tools.raise_pending(run)
+        if handoff_notes and not ctx.is_finished:
+            for name in handoff_requests.values():
+                await _write_note(ctx, f"Handoff requested: {name}")
         if nested is not None:
-            nested._raise_pending()
+            nested._raise_pending(run)
     except BaseException:
+        failed = True
         # Cancellation (client gone) or a failed ctx write: stop the run so its
         # background model/tool tasks don't keep going.  Errors raised by the
         # run itself leave it complete, so this is a no-op for them.
-        if not getattr(result, "is_complete", True):
+        if not getattr(result, "is_complete", False):
             result.cancel()
         raise
     finally:
-        if nested is not None:
-            nested.close()
+        paused = (
+            not failed
+            and not ctx.is_finished
+            and not ctx.is_disconnected
+            and bool(_get(result, "interruptions"))
+        )
+        if unregister is None:
+            tools.close(ctx, run)
+        else:
+            if paused:
+                # Finishing the stream leaves the cards waiting: a later request
+                # can answer the approval. Any other ending abandons the run.
+                unregister()
+                unregister = ctx.cancel_on_disconnect(
+                    stop, on_finish=lambda: close_tools(fail=False)
+                )
+                tools.pause(run, unregister)
+                if nested is not None:
+                    nested._pause(run)
+            else:
+                unregister()
+                close_tools()
 
-    await _write_usage(ctx, result)
+    if not ctx.is_finished and not ctx.is_disconnected:
+        await _write_usage(ctx, tools, run)
 
 
 def agent_tool_stream_handler(
@@ -508,31 +1240,21 @@ def agent_tool_stream_handler(
     detect = detect_tool_error or _default_tool_error
 
     async def on_stream(payload: AgentToolStreamEvent) -> None:
-        if ctx.is_finished:
+        if ctx.is_finished or ctx.is_disconnected:
+            return
+        tools = _active_tools(ctx)
+        invocation = tools.admit(payload, on_stream)
+        if invocation is None:
             return
         event = payload["event"]
         if event.type != "run_item_stream_event":
             return
         agent_name = getattr(payload.get("agent"), "name", None) or "agent"
-        name, item = event.name, event.item
-
-        if name == "tool_called":
-            if nested_tool_calls:
-                await _begin_tool(ctx, item)
-            else:
-                await _write_note(ctx, f"[{agent_name}] Calling {_tool_name(item)}")
-        elif name == "tool_output":
-            if nested_tool_calls:
-                await _end_tool(ctx, item, detect)
-        elif name == "message_output_created":
-            text = _message_text(item.raw_item)
-            if text:
-                await _write_note(ctx, f"[{agent_name}] {text}")
-        elif name == "handoff_occured":
-            target = getattr(getattr(item, "target_agent", None), "name", None)
-            await _write_note(
-                ctx, f"[{agent_name}] Handing off to {target or 'another agent'}"
-            )
+        change = invocation.items.interpret(event)
+        if nested_tool_calls and (change.tool_name or change.is_output):
+            await tools.apply_flat(ctx, invocation, change, detect)
+        elif note := change.note:
+            await _write_note(ctx, f"[{agent_name}] {note}")
 
     return on_stream
 
@@ -570,35 +1292,57 @@ def unwrap_subagent_output(output: Any) -> Any:
     if (
         isinstance(output, dict)
         and output.get("kind") == SUBAGENT_OUTPUT_KIND
+        and output.get("version") == SUBAGENT_OUTPUT_VERSION
+        and "message" in output
         and "result" in output
     ):
         return output["result"]
     return output
 
 
+_Part = TypeVar("_Part", bound=MessagePart)
+
+
+def _same_call(raw: Any, call: Any) -> bool:
+    return all(
+        _get(raw, key) == _get(call, key)
+        for key in ("call_id", "name", "id", "arguments")
+    )
+
+
 @dataclass
 class _ChildRun:
     """Accumulated UI message of one sub-agent invocation (one parent call)."""
 
-    call_id: str
+    origin: _Origin
     agent_name: str
-    # Child parts are plain dicts in AI SDK ``UIMessage`` part shapes rather
-    # than ``types.*UIPart`` models: they are mutated in place on every token
-    # and deep-copied per snapshot, which models would make far costlier.
-    parts: list[dict[str, Any]] = field(default_factory=list)
+    include_reasoning: bool
+    detect: ToolErrorDetector
+    wire_id: str = field(init=False)
+    message: UIMessage = field(init=False)
     # Child-local ids → part; scoped to this call so ids that repeat across
     # parallel child runs (e.g. two runs that both produce ``msg_1``) are
     # kept apart.
-    texts: dict[str, dict[str, Any]] = field(default_factory=dict)
-    reasonings: dict[str, dict[str, Any]] = field(default_factory=dict)
+    texts: dict[str, TextUIPart] = field(default_factory=dict)
+    reasonings: dict[str, ReasoningUIPart] = field(default_factory=dict)
     # Reasoning item id → key of the summary/content part last streamed into it.
     reasoning_keys: dict[str, tuple[Any, ...]] = field(default_factory=dict)
-    tools: dict[str, dict[str, Any]] = field(default_factory=dict)
+    tools: dict[str, ToolUIPart] = field(default_factory=dict)
+    items: _RunItems = field(default_factory=_RunItems)
+    handoffs: set[str] = field(default_factory=set)
     new_step: bool = True
     dirty: bool = False
     last_publish: float | None = None
     timer: asyncio.TimerHandle | None = None
     error: BaseException | None = None
+
+    def __post_init__(self) -> None:
+        self.wire_id = self.origin.call_id
+        self.message = UIMessage(id=f"child_{self.wire_id}", role="assistant")
+
+    def bind_card(self, wire_id: str) -> None:
+        self.wire_id = wire_id
+        self.message.id = f"child_{wire_id}"
 
     def cancel_timer(self) -> None:
         if self.timer is not None:
@@ -606,30 +1350,174 @@ class _ChildRun:
             self.timer = None
 
     def finish_parts(self) -> None:
-        for part in self.parts:
-            if part.get("state") == "streaming":
-                part["state"] = "done"
+        for part in self.message.parts:
+            if isinstance(part, (TextUIPart, ReasoningUIPart)):
+                part.state = "done"
+            elif isinstance(part, ToolUIPart) and part.state == "input-available":
+                _resolve_part(part, _ToolFailure("Tool run did not complete"))
 
+    def add(self, part: _Part) -> _Part:
+        if self.new_step:
+            self.new_step = False
+            self.message.parts.append(StepStartUIPart())
+        self.message.parts.append(part)
+        self.dirty = True
+        return part
 
-def _snapshot(value: Any) -> Any:
-    try:
-        return copy.deepcopy(value)
-    except Exception:  # an uncopyable nested tool output — copy the shell
+    def append(self, delta: _Delta) -> None:
+        item_id = delta.item_id
+        if self.include_reasoning and delta.reasoning:
+            reasoning = self.reasonings.get(item_id)
+            if reasoning is None:
+                reasoning = self.reasonings[item_id] = self.add(
+                    ReasoningUIPart(text="", state="streaming")
+                )
+            elif self.reasoning_keys.get(item_id) != delta.key and reasoning.text:
+                reasoning.text += "\n\n"
+            self.reasoning_keys[item_id] = delta.key
+            reasoning.text += delta.reasoning
+            self.dirty = True
+        if delta.text:
+            text = self.texts.get(item_id)
+            if text is None:
+                text = self.texts[item_id] = self.add(
+                    TextUIPart(text="", state="streaming")
+                )
+            text.text += delta.text
+            self.dirty = True
+
+    def add_tool(self, raw: Any, name: str) -> None:
+        tcid = _call_id(raw) or _make_id()
+        previous = self.tools.get(tcid)
+        if previous is not None and previous.state == "input-available":
+            return
+        part = ToolUIPart(
+            type="dynamic-tool",
+            toolName=name,
+            toolCallId=tcid if previous is None else _make_id(),
+            state="input-available",
+            input=_tool_input(raw),
+        )
+        self.tools[tcid] = self.add(part)
+        result = _hosted_result(raw)
+        if result is not None:
+            _resolve_part(part, result)
+
+    def resolve_tool(self, item: Any) -> None:
+        local_id = _call_id(item.raw_item) or ""
+        part = self.tools.get(local_id)
+        if part is None and (approval := self.origin.approval(local_id)):
+            self.add_tool(approval.raw_item, _tool_name(approval))
+            part = self.tools.get(local_id)
+        if part is None or part.state != "input-available":
+            return
+        _resolve_part(part, _output_result(item, self.detect))
+        self.dirty = True
+
+    def _done_reasoning(self, raw: Any) -> None:
+        if not self.include_reasoning:
+            return
+        item_id = _get(raw, "id")
+        part = self.reasonings.get(item_id)
+        if part is not None:
+            if part.state != "done":
+                part.state = "done"
+                self.dirty = True
+        elif summary := _reasoning_summary(raw):
+            self.reasonings[item_id] = self.add(
+                ReasoningUIPart(text=summary, state="done")
+            )
+
+    def _done_message(self, raw: Any) -> None:
+        msg_id = _get(raw, "id")
+        text = _message_text(raw)
+        part = self.texts.get(msg_id) if msg_id is not None else None
+        if part is None:
+            # Some providers use different IDs for deltas and completed items.
+            part = next(
+                (
+                    p
+                    for p in self.texts.values()
+                    if p.state == "streaming" and p.text == text
+                ),
+                None,
+            )
+        if part is not None:
+            if part.state != "done" or (text and text != part.text):
+                part.text = text or part.text
+                part.state = "done"
+                self.dirty = True
+        elif text:
+            part = self.add(TextUIPart(text=text, state="done"))
+        if msg_id is not None and part is not None:
+            self.texts[msg_id] = part
+
+    def _apply_raw(self, data: Any) -> bool:
+        update = _raw_update(data)
+        if update.delta is not None:
+            self.append(update.delta)
+        elif update.new_response:
+            # Chat Completions reuses item IDs across responses. Keep tool
+            # history so each repeated provider ID gets a distinct wire ID.
+            self.new_step = True
+            self.texts.clear()
+            self.reasonings.clear()
+            self.reasoning_keys.clear()
+        elif update.reasoning is not None:
+            self._done_reasoning(update.reasoning)
+        for raw in update.calls:
+            if _call_id(raw) and _get(raw, "name") not in self.handoffs:
+                self.add_tool(raw, _get(raw, "name") or "tool")
+        return update.flush
+
+    def apply(self, event: Any) -> bool:
+        """Accumulate one event and indicate whether to flush immediately."""
+        if event.type == "raw_response_event":
+            return self._apply_raw(event.data)
+        if event.type == "agent_updated_stream_event":
+            self.handoffs = _handoff_names(event.new_agent)
+            self.new_step = True
+            return False
+        if event.type != "run_item_stream_event":
+            return False
+        change = self.items.interpret(event)
+        name, item = change.name, change.item
+        raw = getattr(item, "raw_item", None)
+        if name == "message_output_created":
+            self._done_message(raw)
+        elif name == "reasoning_item_created":
+            self._done_reasoning(raw)
+        elif change.tool_name:
+            self.add_tool(raw, change.tool_name)
+        elif change.is_output:
+            self.resolve_tool(item)
+        elif change.handoff:
+            tool = self.tools.get(change.call_id)
+            if tool is not None and tool.state == "input-available":
+                _resolve_part(tool, _ToolSuccess(_get(raw, "output")))
+            self.add(DataUIPart(type="data-handoff", data=change.handoff))
+        return True
+
+    def snapshot(self) -> dict[str, Any]:
+        message = self.message.model_dump(mode="json", exclude_none=True)
+        for part in message["parts"]:
+            if part.get("state") == "output-available":
+                part.setdefault("output", None)
         return {
-            **value,
-            "message": {
-                **value["message"],
-                "parts": [dict(p) for p in value["message"]["parts"]],
-            },
+            "kind": SUBAGENT_OUTPUT_KIND,
+            "version": SUBAGENT_OUTPUT_VERSION,
+            "agentName": self.agent_name,
+            "message": message,
         }
 
 
-def _resolve_part(part: dict[str, Any], result: _ToolResult) -> None:
-    error, output = result
-    if error is not None:
-        part.update(state="output-error", errorText=error)
+def _resolve_part(part: ToolUIPart, result: _ToolResult) -> None:
+    if isinstance(result, _ToolFailure):
+        part.state = "output-error"
+        part.errorText = result.error
     else:
-        part.update(state="output-available", output=output)
+        part.output = result.output
+        part.state = "output-available"
 
 
 class NestedAgentTranscripts:
@@ -726,8 +1614,9 @@ class NestedAgentTranscripts:
       showing an incomplete "successful" card.  Errors from runs whose parent
       tool part never appeared (e.g. a deeper agent wired to the same
       callback) are only logged.
-    * **End of run** — when ``consume_agent_stream`` ends for any reason it
-      calls :meth:`close`: pending timers are cancelled, cards still running
+    * **End of run** — an approval interruption pauses publication until
+      resume or explicit close. Otherwise ``consume_agent_stream`` calls
+      :meth:`close`: pending timers are cancelled, cards still running
       are failed (unless the context is already finished), state is cleared
       and late callbacks are ignored until the next ``consume_agent_stream``
       reuses the instance.
@@ -757,214 +1646,57 @@ class NestedAgentTranscripts:
         self._throttle = throttle
         self._include_reasoning = include_reasoning
         self._detect = detect_tool_error or _default_tool_error
-        # Child runs of the current consume_agent_stream, keyed by parent
-        # call id; removed when finalized.
-        self._runs: dict[str, _ChildRun] = {}
+        # Keep callbacks that raced the parent separate by SDK object identity.
+        self._runs: dict[_Origin, _ChildRun] = {}
         # Parent tool parts begun and not yet resolved in the current run.
-        self._open_calls: set[str] = set()
+        self._open_calls: dict[str, _Origin] = {}
+        self._tools: _AgentTools | None = None
+        # Consumers using this instance, including runs paused for approval.
+        self._consumers: list[_Run] = []
         self._closed = False
-        self._unrouted: set[str] = set()
 
     # ── SDK callback ──────────────────────────────────────────────────────
 
     async def on_stream(self, payload: AgentToolStreamEvent) -> None:
         """``Agent.as_tool(on_stream=...)`` callback."""
-        if self._closed or self._ctx.is_finished:
+        if self._closed or self._ctx.is_finished or self._ctx.is_disconnected:
             return
         agent_name = getattr(payload.get("agent"), "name", None) or "agent"
-        call_id = _call_id(payload.get("tool_call"))
-        if call_id is None or call_id == _FAKE_CALL_ID:
-            if agent_name not in self._unrouted:
-                self._unrouted.add(agent_name)
-                logger.warning(
-                    "Dropping nested events from %r: no unique originating "
-                    "tool call id",
-                    agent_name,
-                )
+        tools = self._tools or _active_tools(self._ctx)
+        origin = tools.admit(payload, self.on_stream)
+        if origin is None:
             return
-        run = self._runs.get(call_id)
+        call_id = origin.call_id
+        # A deeper agent can reuse a sibling's call ID. The SDK supplies the
+        # originating function call with every callback, including on resume.
+        parent = self._open_calls.get(call_id)
+        if parent is not None and parent is not origin and not parent.provisional:
+            return
+        run = self._runs.get(origin)
         if run is None:
-            run = self._runs[call_id] = _ChildRun(call_id, agent_name)
+            run = self._runs[origin] = _ChildRun(
+                origin, agent_name, self._include_reasoning, self._detect
+            )
+            run.handoffs = _handoff_names(payload.get("agent"))
+            if parent is origin:
+                run.bind_card(self._ctx.current_tool_call_id(call_id))
         if run.error is not None:
             return
         try:
-            flush = self._apply(run, payload["event"])
+            flush = run.apply(payload["event"])
             self._touch(run, flush=flush)
         except Exception as exc:
             logger.exception("Failed to render nested agent event")
             run.error = exc
             run.cancel_timer()
 
-    # ── Accumulation ──────────────────────────────────────────────────────
-
-    def _add(self, run: _ChildRun, part: dict[str, Any]) -> dict[str, Any]:
-        if run.new_step:
-            run.new_step = False
-            run.parts.append({"type": "step-start"})
-        run.parts.append(part)
-        run.dirty = True
-        return part
-
-    def _add_reasoning(self, run: _ChildRun, item_id: Any, text: str) -> None:
-        if self._include_reasoning and text and item_id not in run.reasonings:
-            run.reasonings[item_id] = self._add(
-                run, {"type": "reasoning", "text": text, "state": "done"}
-            )
-
-    @staticmethod
-    def _set(run: _ChildRun, part: dict[str, Any], **values: Any) -> None:
-        """Update *part*, marking *run* dirty only if something changed."""
-        for key, value in values.items():
-            if part.get(key) != value:
-                part[key] = value
-                run.dirty = True
-
-    def _done_reasoning(self, run: _ChildRun, item_id: Any, summary: str) -> None:
-        part = run.reasonings.get(item_id)
-        if part is not None:
-            self._set(run, part, state="done")
-        else:
-            self._add_reasoning(run, item_id, summary)
-
-    def _apply(self, run: _ChildRun, event: Any) -> bool:
-        """Fold *event* into *run*; return ``True`` to publish without throttle.
-
-        Sets ``run.dirty`` only when the transcript actually changed.
-        """
-        etype = event.type
-        if etype == "raw_response_event":
-            self._apply_raw(run, event.data)
-            return False
-
-        if etype == "agent_updated_stream_event":
-            run.new_step = True
-            return False
-
-        if etype != "run_item_stream_event":
-            return False
-
-        name, item = event.name, event.item
-        raw = getattr(item, "raw_item", None)
-        if name == "message_output_created":
-            msg_id = _get(raw, "id")
-            text = _message_text(raw)
-            part = run.texts.get(msg_id) if msg_id is not None else None
-            if part is None:
-                # Streamed under a different item id: match by content.
-                part = next(
-                    (
-                        p
-                        for p in run.texts.values()
-                        if p["state"] == "streaming" and p["text"] == text
-                    ),
-                    None,
-                )
-            if part is not None:
-                # Already streamed as deltas: the completed item is
-                # authoritative, but never duplicated.
-                self._set(run, part, text=text or part["text"], state="done")
-            elif text:
-                part = self._add(run, {"type": "text", "text": text, "state": "done"})
-                if msg_id is not None:
-                    run.texts[msg_id] = part
-        elif name == "reasoning_item_created":
-            self._done_reasoning(run, _get(raw, "id"), _reasoning_summary(raw))
-        elif name == "tool_called":
-            tcid = _call_id(raw) or f"tool_{len(run.tools)}"
-            part = self._add(
-                run,
-                {
-                    "type": "dynamic-tool",
-                    "toolName": _tool_name(item),
-                    "toolCallId": tcid,
-                    "state": "input-available",
-                    "input": _tool_input(raw),
-                },
-            )
-            run.tools[tcid] = part
-            result = _hosted_result(raw)
-            if result is not None:
-                _resolve_part(part, result)
-        elif name == "tool_output":
-            tcid = _call_id(raw)
-            part = run.tools.get(tcid) if tcid is not None else None
-            if part is not None:
-                _resolve_part(part, _output_result(item, self._detect))
-                run.dirty = True
-        elif name == "handoff_occured":
-            source = getattr(getattr(item, "source_agent", None), "name", None)
-            target = getattr(getattr(item, "target_agent", None), "name", None)
-            self._add(
-                run,
-                {"type": "data-handoff", "data": {"from": source, "to": target}},
-            )
-        return True
-
-    def _apply_raw(self, run: _ChildRun, data: Any) -> None:
-        dtype = _get(data, "type")
-        if dtype == "response.created":
-            # Item ids are only unique within one model response (Chat
-            # Completions models reuse a fake id for every item).
-            run.new_step = True
-            run.texts.clear()
-            run.reasonings.clear()
-            run.reasoning_keys.clear()
-        elif dtype == "response.output_text.delta":
-            if not data.delta:
-                return
-            part = run.texts.get(data.item_id)
-            if part is None:
-                part = run.texts[data.item_id] = self._add(
-                    run, {"type": "text", "text": "", "state": "streaming"}
-                )
-            part["text"] += data.delta
-            run.dirty = True
-        elif dtype in (
-            "response.reasoning_text.delta",
-            "response.reasoning_summary_text.delta",
-        ):
-            if not self._include_reasoning or not data.delta:
-                return
-            key = _reasoning_delta_key(data)
-            part = run.reasonings.get(data.item_id)
-            if part is None:
-                part = run.reasonings[data.item_id] = self._add(
-                    run, {"type": "reasoning", "text": "", "state": "streaming"}
-                )
-            elif run.reasoning_keys.get(data.item_id) != key and part["text"]:
-                # A new summary part of the same item: separate it like the
-                # non-streamed path (``_reasoning_summary``) does.
-                part["text"] += "\n\n"
-            run.reasoning_keys[data.item_id] = key
-            part["text"] += data.delta
-            run.dirty = True
-        elif (
-            dtype == "response.output_item.done"
-            and _get(data.item, "type") == "reasoning"
-        ):
-            self._done_reasoning(
-                run, _get(data.item, "id"), _reasoning_summary(data.item)
-            )
-
     # ── Publishing ────────────────────────────────────────────────────────
-
-    def _envelope(self, run: _ChildRun) -> dict[str, Any]:
-        return {
-            "kind": SUBAGENT_OUTPUT_KIND,
-            "version": SUBAGENT_OUTPUT_VERSION,
-            "agentName": run.agent_name,
-            "message": {
-                "id": f"child_{run.call_id}",
-                "role": "assistant",
-                "parts": run.parts,
-            },
-        }
 
     def _can_publish(self, run: _ChildRun) -> bool:
         return (
             not self._closed
             and run.error is None
-            and run.call_id in self._open_calls
+            and self._open_calls.get(run.origin.call_id) is run.origin
             and not self._ctx.is_finished
         )
 
@@ -997,94 +1729,147 @@ class NestedAgentTranscripts:
             return
         run.dirty = False
         run.last_publish = asyncio.get_running_loop().time()
-        # _snapshot already returns a private copy: don't copy it again.
-        self._ctx._write_preliminary_tool_output(
-            run.call_id, _snapshot(self._envelope(run)), copy_output=False
-        )
+        self._ctx.publish_tool_snapshot(run.wire_id, run.snapshot())
 
     def _fail(self, run: _ChildRun, error: str) -> None:
         """Resolve *run*'s parent card as failed, keeping its transcript."""
         run.cancel_timer()
-        self._open_calls.discard(run.call_id)
+        self._open_calls.pop(run.origin.call_id, None)
         ctx = self._ctx
         run.finish_parts()
-        if run.parts:
-            transcript = _snapshot(self._envelope(run))
-            record = ctx._find_tool_record(run.call_id)
-            if record is not None:
-                record.preliminary_output = transcript
-            ctx.write_event_to_stream(
-                DataEvent(
-                    type=f"data-{SUBAGENT_TRANSCRIPT_DATA}",
-                    id=f"subagent_{run.call_id}",
-                    data={"toolCallId": run.call_id, **transcript},
-                )
+        transcript = None
+        data_part = None
+        if run.message.parts:
+            transcript = run.snapshot()
+            data_part = DataPartRecord(
+                name=SUBAGENT_TRANSCRIPT_DATA,
+                id=f"subagent_{run.wire_id}",
+                data={"toolCallId": run.wire_id, **transcript},
             )
-        ctx._fail_tool_call(run.call_id, error)
+        ctx.fail_tool_call_nowait(
+            run.wire_id, error, partial=transcript, data_part=data_part
+        )
 
     # ── Parent lifecycle (called by consume_agent_stream) ─────────────────
 
-    def _open(self) -> None:
+    def _open(self, ctx: StreamContext[Any], tools: _AgentTools, run: _Run) -> None:
         """Start accepting callbacks for a new ``consume_agent_stream``."""
+        if ctx is not self._ctx:
+            raise ValueError("NestedAgentTranscripts must use the same StreamContext")
+        self._tools = tools
+        # ``tools.open`` merged a paused run into the one resuming it.
+        self._consumers = [
+            r for r in self._consumers if r in tools.active or r in tools.paused
+        ]
+        self._consumers.append(run)
         self._closed = False
 
-    def _parent_started(self, call_id: str) -> None:
-        if call_id == _FAKE_CALL_ID:
+    def _parent_started(self, origin: _Origin) -> None:
+        call_id = origin.call_id
+        if call_id == _FAKE_CALL_ID or self._open_calls.get(call_id) is origin:
             return
-        self._open_calls.add(call_id)
-        run = self._runs.get(call_id)
+        self._open_calls[call_id] = origin
+        run = self._runs.get(origin)
         if run is not None:
+            run.bind_card(self._ctx.current_tool_call_id(call_id))
             self._touch(run, flush=True)
 
-    async def _finalize(self, item: Any, detect: ToolErrorDetector) -> bool:
+    def _finalize(self, item: Any, detect: ToolErrorDetector) -> bool:
         """Resolve the parent tool part; ``False`` if *item* isn't ours."""
         call_id = _call_id(item.raw_item)
-        run = self._runs.pop(call_id, None) if call_id is not None else None
+        if call_id is None or call_id not in self._open_calls:
+            return False
+        origin = self._open_calls[call_id]
+        run = self._runs.get(origin)
         if run is None:
+            self._open_calls.pop(call_id, None)
             return False
         if run.error is not None:
-            self._fail(run, _RENDER_ERROR)
             raise run.error
-        error, output = _output_result(item, detect)
-        if error is not None:
-            self._fail(run, error)
+        result = _output_result(item, detect)
+        if isinstance(result, _ToolFailure):
+            self._fail(run, result.error)
+            del self._runs[origin]
             return True
         run.cancel_timer()
-        self._open_calls.discard(run.call_id)
         run.finish_parts()
-        final = _snapshot(self._envelope(run))
-        final["result"] = output
-        await self._ctx.complete_tool_call(run.call_id, final)
+        final = run.snapshot()
+        # A structured child return value may contain fields omitted by the
+        # SDK when constructing the parent's function_call_output.
+        final["result"] = to_jsonable_python(
+            _get(item.raw_item, "output", result.output)
+        )
+        self._ctx.publish_tool_snapshot(run.wire_id, final, final=True)
+        self._open_calls.pop(call_id, None)
+        del self._runs[origin]
         return True
+
+    def _pause(self, run: _Run) -> None:
+        """Retain live child parts across an SDK approval interruption."""
+        for child in self._runs.values():
+            if child.origin.call_id in run.calls:
+                self._publish(child)
 
     def close(self) -> None:
         """
-        End the current run: cancel timers, fail cards still running and
-        ignore late callbacks.
+        End every run using this instance: cancel timers, fail cards still
+        running and ignore late callbacks.
 
-        Called by ``consume_agent_stream`` when it ends for any reason.  The
-        instance can then be reused by a later ``consume_agent_stream``.
+        Call explicitly to abandon an approval while keeping the stream open.
+        A run that ends, or whose stream closes, cleans up after itself.
         """
+        tools = self._tools
+        for run in list(self._consumers):
+            self._end(run)
+            if tools is not None:
+                tools.close(self._ctx, run)
         self._closed = True
-        writable = not self._ctx.is_finished
-        for run in self._runs.values():
-            run.cancel_timer()
-            if run.call_id in self._open_calls and writable:
-                self._fail(run, _CANCELLED_ERROR)
-            elif run.error is not None:
+
+    def _end(self, run: _Run, *, fail: bool = True) -> None:
+        """Close the cards of *run*; ``fail=False`` leaves them pending."""
+        if run not in self._consumers:
+            return
+        self._consumers.remove(run)
+        last = not self._consumers
+        writable = fail and not self._ctx.is_finished
+        for origin, child in list(self._runs.items()):
+            parent = self._open_calls.get(origin.call_id) is origin
+            if not last and not (parent and origin.call_id in run.calls):
+                continue
+            child.cancel_timer()
+            if parent and writable:
+                self._fail(child, _RENDER_ERROR if child.error else _CANCELLED_ERROR)
+            elif child.error is not None:
                 logger.warning(
                     "Discarding nested transcript error for unmatched call %r: %r",
-                    run.call_id,
-                    run.error,
+                    origin.call_id,
+                    child.error,
                 )
-        self._runs.clear()
-        self._open_calls.clear()
+            del self._runs[origin]
+        # A run can stop at an approval gate before the first child callback.
+        # Abandoning that run must also close those empty cards.
+        for provider_id in list(self._open_calls):
+            if not last and provider_id not in run.calls:
+                continue
+            del self._open_calls[provider_id]
+            wire_id = self._ctx.current_tool_call_id(provider_id)
+            if writable and self._ctx.has_open_tool_call(wire_id):
+                self._ctx.fail_tool_call_nowait(wire_id, _CANCELLED_ERROR)
+        if last:
+            self._closed = True
+            self._runs.clear()
+            self._open_calls.clear()
+            self._tools = None
 
-    def _raise_pending(self) -> None:
-        """Re-raise a stored error of a card the parent opened but never closed."""
-        for run in self._runs.values():
-            if run.error is not None and run.call_id in self._open_calls:
-                raise run.error
+    def _raise_pending(self, run: _Run) -> None:
+        """Re-raise a stored error of a card *run* opened but never closed."""
+        for child in self._runs.values():
+            if (
+                child.error is not None
+                and child.origin.call_id in run.calls
+                and self._open_calls.get(child.origin.call_id) is child.origin
+            ):
+                raise child.error
 
 
 __all__ = [
@@ -1098,4 +1883,5 @@ __all__ = [
     "agent_tool_stream_handler",
     "consume_agent_stream",
     "unwrap_subagent_output",
+    "with_custom_tool_errors",
 ]

@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 
 
 class BaseEvent(BaseModel):
@@ -120,11 +120,21 @@ class ToolOutputAvailableEvent(BaseEvent):
     output: Any
     preliminary: bool | None = None
 
+    def encode(self) -> str:
+        # A null result is still a result; the output key is required.
+        exclude = {"preliminary"} if self.preliminary is None else set()
+        return "data: " + self.model_dump_json(exclude=exclude) + "\n\n"
+
 
 class ToolOutputErrorEvent(BaseEvent):
     type: Literal["tool-output-error"] = "tool-output-error"
     toolCallId: str
-    errorText: str
+    errorText: str = Field(validation_alias=AliasChoices("errorText", "error"))
+
+    @property
+    def error(self) -> str:
+        """Compatibility with the pre-v6 Python field name."""
+        return self.errorText
 
 
 # ── Sources ────────────────────────────────────────────────────────────────────

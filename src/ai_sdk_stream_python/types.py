@@ -144,6 +144,7 @@ class ToolUIPart(BaseModel):
     title: str | None = None
     providerExecuted: bool | None = None
     state: ToolUIPartState
+    preliminary: bool | None = None
     input: Any = None
     output: Any = None
     errorText: str | None = None

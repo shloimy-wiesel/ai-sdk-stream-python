@@ -5,7 +5,6 @@ Tests for StreamContext — lifecycle state machine and edge cases.
 from __future__ import annotations
 
 import asyncio
-import json
 import os
 import sys
 
@@ -14,8 +13,10 @@ import pytest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from pydantic import BaseModel
+from stream_helpers import collect as collect_stream
 
 from ai_sdk_stream_python import StreamContext
+from ai_sdk_stream_python.collect import StreamRecord
 from ai_sdk_stream_python.events import (
     StartEvent,
     TextDeltaEvent,
@@ -24,18 +25,6 @@ from ai_sdk_stream_python.events import (
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
-
-
-async def collect_stream(ctx: StreamContext) -> list[dict]:
-    """Drain ctx.stream() and return parsed event dicts (skipping [DONE])."""
-    events = []
-    async for chunk in ctx.stream():
-        if chunk.strip() == "data: [DONE]":
-            break
-        raw = chunk.removeprefix("data: ").strip()
-        if raw:
-            events.append(json.loads(raw))
-    return events
 
 
 async def run_and_collect(producer, **kwargs) -> list[dict]:
@@ -1200,3 +1189,37 @@ class TestToolCallsInReasoning:
 # ---------------------------------------------------------------------------
 
 pytestmark = pytest.mark.asyncio
+
+
+@pytest.mark.parametrize("consumer", ["close", "cancel"])
+async def test_disconnect_does_not_interrupt_a_plain_producer(consumer: str):
+    """Work continues after the client leaves, so on_finish can persist it."""
+    saved: list[StreamRecord] = []
+    ctx = StreamContext(on_finish=saved.append)
+    release = asyncio.Event()
+
+    async def work(ctx: StreamContext) -> None:
+        handle = await ctx.begin_tool_call("search", {})
+        await release.wait()
+        await ctx.complete_tool_call(handle.toolCallId, "result")
+        await ctx.write_text("answer")
+
+    task = await ctx.run(work)
+    if consumer == "close":
+        stream = ctx.stream()
+        await anext(stream)
+        await stream.aclose()
+    else:
+        reader = asyncio.create_task(collect_stream(ctx))
+        await asyncio.sleep(0.01)
+        reader.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await reader
+    assert ctx.is_disconnected
+    release.set()
+    await asyncio.wait_for(task, 1)
+    [record] = saved
+    assert record.text == "answer"
+    assert [(t.state, t.output) for t in record.tool_calls] == [
+        ("output-available", "result")
+    ]

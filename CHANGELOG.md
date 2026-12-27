@@ -1,158 +1,31 @@
 # CHANGELOG
 
 
-## v0.5.0-b.6 (2026-11-10)
-
-### Bug Fixes
-
-- **contrib**: Open a tool card while its tool is still running
-  ([#78](https://github.com/shloimy-wiesel/ai-sdk-stream-python/pull/78),
-  [`23f1759`](https://github.com/shloimy-wiesel/ai-sdk-stream-python/commit/23f175965c7cc37dd07a99b03ce922d175f42ef9))
-
-The Agents SDK queues the `tool_called` run item only after the step's tools have returned, so a
-  tool part built from it alone first appears when there is nothing left to show: a slow tool looked
-  instant, and `NestedAgentTranscripts` had no part to publish on, buffering every sub-agent
-  snapshot until the run it was narrating had finished.
-
-Calls the SDK runs itself (`function_call`) are now opened from the raw `response.output_item.done`
-  item, which the model emits while its turn is still streaming — before any tool executes.
-  `tool_called` skips a call already opened that way, so nothing is emitted twice; hosted calls (web
-  search, MCP, ...) carry their own result and keep opening and resolving from `tool_called`.
-
-Closes the gap behind #76: sub-agent transcripts now reach the client while the sub-agent writes
-  them.
-
-
-## v0.5.0-b.5 (2026-11-10)
+## v1.0.0 (2026-12-27)
 
 ### Features
 
-- Stream nested agent transcripts as preliminary tool results
-  ([#77](https://github.com/shloimy-wiesel/ai-sdk-stream-python/pull/77),
-  [`c2c7f7d`](https://github.com/shloimy-wiesel/ai-sdk-stream-python/commit/c2c7f7d0605d3306f5dc03382c5ebd8438d346c1))
+- **contrib**: Stream OpenAI Agents runs and nested tool transcripts
+  ([#80](https://github.com/shloimy-wiesel/ai-sdk-stream-python/pull/80),
+  [`57b5854`](https://github.com/shloimy-wiesel/ai-sdk-stream-python/commit/57b5854e2980357c85135c8befdc0ff58912199f))
 
-* feat: stream nested agent transcripts as preliminary tool results
+Add the optional OpenAI Agents SDK adapter (`ai-sdk-stream-python[agents]`) with live sub-agent
+  transcripts, approvals within and across requests, and concurrent runs on one StreamContext. Add
+  preliminary tool outputs, `ctx.response()`, and the `testing` helpers for canned streams.
 
-Add a generic preliminary-output primitive and an opt-in adapter that streams each agent-as-tool's
-  live transcript into its own tool card.
+Closes #67 Closes #76
 
-- ToolOutputAvailableEvent gains optional `preliminary`. -
-  StreamContext.write_preliminary_tool_output() emits full snapshots; ToolCallRecord tracks `state`
-  and keeps snapshots in `preliminary_output` (deep-copied) so partial output is never recorded as a
-  success, and survives a later failure. - contrib.openai_agents.NestedAgentTranscripts:
-  request-scoped handler keyed by the originating tool call id; accumulates child text, reasoning,
-  nested tools and handoffs into a typed UI message; buffers until the parent tool part exists;
-  throttles snapshots with a trailing flush; finalizes once from the parent tool_output (adding the
-  unchanged model-facing `result`); surfaces callback failures from consume_agent_stream; ignores
-  late writes after close. - Legacy agent_tool_stream_handler is unchanged.
+BREAKING CHANGE: `tool-output-error` events emit `errorText` instead of `error`, as AI SDK v6
+  requires. Tool results need an open tool call, and a reused tool call ID gets a new generated ID;
+  use the ID on the returned handle.
 
-Includes a real-Runner end-to-end test with a scripted model, a recorded SSE fixture, and a script
-  that replays it through AI SDK readUIMessageStream.
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 
-Closes #76
+### Breaking Changes
 
-Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
-
-* fix: address review findings on nested agent transcripts
-
-- Unwrap the subagent envelope to `result` for model input (`unwrap_subagent_output`, used by
-  `convert_to_openai_messages`) - Resolve parent cards on callback error, cancellation and run
-  errors; send the transcript of failed cards as a `data-subagent-transcript` part (the AI SDK drops
-  `output` on tool-output-error) with finalized states - Make `NestedAgentTranscripts` reusable
-  across sequential runs - Guard `write_preliminary_tool_output` against unopened/resolved calls -
-  Stop pending throttle timers from publishing after a callback error - Treat `__fake_id__` parent
-  calls as unroutable; fresh transcript on a reused call id - Only log errors from child runs whose
-  parent card never appeared; clear state on close - Separate streamed reasoning summary parts with
-  a blank line - Skip the second deep copy per publish; publish only on real changes - Clear
-  `preliminary_output` on success - Deduplicate hosted/tool-output resolution; reuse
-  `ToolUIPartState`; `cancel_timer` helper and a single open-calls set
-
-* test: add AI SDK client fixture for failed sub-agent transcripts
-
-Records a stream where one sub-agent fails and another is interrupted by a run error, and replays it
-  through readUIMessageStream to check both cards end as output-error while their transcripts
-  survive as data-subagent-transcript parts.
-
----------
-
-Co-authored-by: Claude Opus 5.5 <noreply@anthropic.com>
-
-
-## v0.5.0-b.4 (2026-11-05)
-
-### Bug Fixes
-
-- Emit errorText in tool-output-error chunks
-  ([#73](https://github.com/shloimy-wiesel/ai-sdk-stream-python/pull/73),
-  [`ed04b0b`](https://github.com/shloimy-wiesel/ai-sdk-stream-python/commit/ed04b0bff67ea48608a832f54cf072e1d5a8328d))
-
-The AI SDK v6 uiMessageChunkSchema names the field errorText; emitting `error` made the client
-  reject the chunk and break the stream.
-
-Adds a conformance test that validates every emitted chunk against a mirror of the v6 schema
-  (ai@6.0.323) with unknown keys forbidden.
-
-Closes #72
-
-Co-authored-by: Claude Opus 5.5 <noreply@anthropic.com>
-
-
-## v0.5.0-b.3 (2026-11-05)
-
-### Features
-
-- Add test_stream helpers for streaming fake responses
-  ([#71](https://github.com/shloimy-wiesel/ai-sdk-stream-python/pull/71),
-  [`50684b3`](https://github.com/shloimy-wiesel/ai-sdk-stream-python/commit/50684b386fd2543e784b497d6f4bfdea3f0e1066))
-
-Add ai_sdk_stream_python.testing with test_stream() and test_stream_response(), plus a
-  StreamContext.test_stream() method. They stream canned text, and optionally canned reasoning and
-  tool calls, so users can try a frontend without calling an LLM.
-
-Co-authored-by: Claude Opus 5.5 <noreply@anthropic.com>
-
-
-## v0.5.0-b.2 (2026-11-05)
-
-### Bug Fixes
-
-- **contrib**: Write reasoning before text in OpenAI adapters
-  ([#70](https://github.com/shloimy-wiesel/ai-sdk-stream-python/pull/70),
-  [`d73d8ae`](https://github.com/shloimy-wiesel/ai-sdk-stream-python/commit/d73d8aeb29951720642f127d014dca782aa3435f))
-
-* fix(contrib): write reasoning deltas before text in consume_openai_stream
-
-Closes #69
-
-Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
-
-* fix(contrib): write reasoning items before text in consume_agent_stream
-
----------
-
-Co-authored-by: Claude Sonnet 5.5 <noreply@anthropic.com>
-
-
-## v0.5.0-b.1 (2026-11-05)
-
-### Features
-
-- **contrib**: Add OpenAI Agents SDK adapter
-  ([#68](https://github.com/shloimy-wiesel/ai-sdk-stream-python/pull/68),
-  [`dbd6ef6`](https://github.com/shloimy-wiesel/ai-sdk-stream-python/commit/dbd6ef6c7a8ea46d77c065d20e5e4534fb2d62ce))
-
-Add ai_sdk_stream_python.contrib.openai_agents (installed via the new `agents` extra) with:
-
-- consume_agent_stream(result, ctx): maps Runner.run_streamed events to StreamContext writes —
-  text/reasoning deltas, tool calls keyed by call_id (parallel-safe), handoff notes, new steps on
-  agent updates, opt-in MCP hook, and usage from result.context_wrapper.usage. Cancels the run on
-  task cancellation or external ctx finish. - agent_tool_stream_handler(ctx): on_stream callback for
-  Agent.as_tool that renders nested agent activity as reasoning notes (or as tool parts with
-  nested_tool_calls=True), never as top-level text.
-
-Closes #67
-
-Co-authored-by: Claude Opus 5.5 <noreply@anthropic.com>
+- **contrib**: `tool-output-error` events emit `errorText` instead of `error`, as AI SDK v6
+  requires. Tool results need an open tool call, and a reused tool call ID gets a new generated ID;
+  use the ID on the returned handle.
 
 
 ## v0.4.1 (2026-08-25)
@@ -267,9 +140,6 @@ Also adds chatbot-backend example (FastAPI + Redis + 5 tools), hierarchical AGEN
 
 
 ## v0.1.2 (2026-03-22)
-
-
-## v0.1.2-b.1 (2026-03-22)
 
 ### Bug Fixes
 

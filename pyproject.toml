@@ -1,6 +1,6 @@
 [project]
 name = "ai-sdk-stream-python"
-version = "0.5.0-b.6"
+version = "1.0.0"
 description = "A Python package for AI SDK streaming utilities"
 readme = "README.md"
 authors = [
@@ -42,9 +42,7 @@ Repository = "https://github.com/shloimy-wiesel/ai-sdk-stream-python"
 Changelog = "https://github.com/shloimy-wiesel/ai-sdk-stream-python/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
-agents = [
-    "openai-agents>=0.7",
-]
+agents = ["openai-agents>=0.19.1"]
 
 [build-system]
 requires = ["uv_build>=0.10.9,<0.11.0"]
@@ -52,7 +50,7 @@ build-backend = "uv_build"
 
 [dependency-groups]
 dev = [
-    "openai-agents>=0.7",
+    "openai-agents>=0.19.1",
     "pyright>=1.1.390",
     "pytest>=8.4.2",
     "pytest-asyncio>=1.2.0",

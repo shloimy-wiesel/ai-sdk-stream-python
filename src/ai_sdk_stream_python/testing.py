@@ -38,11 +38,14 @@ import asyncio
 import json
 import re
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any, TypedDict
 
 from fastapi.responses import StreamingResponse
 
 from .context import StreamContext
+
+if TYPE_CHECKING:
+    from typing_extensions import Unpack
 
 __all__ = [
     "DEFAULT_REASONING",
@@ -61,6 +64,17 @@ class FakeToolCall:
     tool_name: str
     input: dict[str, Any]
     output: Any
+
+
+class TestStreamOptions(TypedDict, total=False):
+    """Content options forwarded to test_stream, where defaults are applied."""
+
+    reasoning: bool
+    tool_calls: bool
+    delay: float
+    text: str | None
+    reasoning_text: str | None
+    tools: list[FakeToolCall] | tuple[FakeToolCall, ...] | None
 
 
 DEFAULT_REASONING = (
@@ -173,13 +187,7 @@ test_stream.__test__ = False  # type: ignore[attr-defined]
 
 
 async def test_stream_response(
-    *,
-    reasoning: bool = False,
-    tool_calls: bool = False,
-    delay: float = 0.03,
-    text: str | None = None,
-    reasoning_text: str | None = None,
-    tools: list[FakeToolCall] | tuple[FakeToolCall, ...] | None = None,
+    **options: Unpack[TestStreamOptions],
 ) -> StreamingResponse:
     """
     Return a ready-to-serve ``StreamingResponse`` that plays :func:`test_stream`.
@@ -188,23 +196,8 @@ async def test_stream_response(
     """
     ctx: StreamContext[Any] = StreamContext()
 
-    async def _work(c: StreamContext[Any]) -> None:
-        await test_stream(
-            c,
-            reasoning=reasoning,
-            tool_calls=tool_calls,
-            delay=delay,
-            text=text,
-            reasoning_text=reasoning_text,
-            tools=tools,
-        )
-
-    await ctx.run(_work)
-    return StreamingResponse(
-        ctx.stream(),
-        media_type="text/event-stream",
-        headers=ctx.response_headers,
-    )
+    await ctx.run(lambda c: test_stream(c, **options))
+    return ctx.response()
 
 
 test_stream_response.__test__ = False  # type: ignore[attr-defined]

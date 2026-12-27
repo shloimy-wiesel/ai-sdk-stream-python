@@ -5,33 +5,11 @@
 //
 // Without an argument, `ai` is resolved from the current directory
 // (e.g. run it from example/frontend after `npm install`).
-import { readFileSync } from "node:fs";
-import { createRequire } from "node:module";
-import { pathToFileURL } from "node:url";
-
-const aiPath = process.argv[2]
-  ? pathToFileURL(createRequire(`${process.cwd()}/`).resolve(process.argv[2]))
-      .href
-  : "ai";
-const { readUIMessageStream } = await import(aiPath);
-
-const sse = readFileSync(new URL("nested_agent_transcript.sse", import.meta.url), "utf8");
-const chunks = sse
-  .split("\n\n")
-  .map((l) => l.replace(/^data: /, "").trim())
-  .filter((l) => l && l !== "[DONE]")
-  .map((l) => JSON.parse(l));
-
-const stream = new ReadableStream({
-  start(c) {
-    for (const chunk of chunks) c.enqueue(chunk);
-    c.close();
-  },
-});
+import { readFixture } from "./read_fixture.mjs";
 
 const seen = { call_a: [], call_b: [] };
 let last;
-for await (const message of readUIMessageStream({ stream })) {
+for await (const message of await readFixture("nested_agent_transcript.sse")) {
   last = message;
   for (const part of message.parts) {
     if (!part.toolCallId || part.state !== "output-available") continue;
