@@ -5,7 +5,8 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from pydantic import BaseModel, Field
+import pytest
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from stream_helpers import collect
 
 from ai_sdk_stream_python import (
@@ -227,20 +228,39 @@ async def test_parts_share_the_records_of_the_other_lists():
 class Result(BaseModel):
     my_id: int = Field(default=1, serialization_alias="myId")
     note: str | None = None
+    score: float = float("nan")
+
+
+class AliasedResult(Result):
+    model_config = ConfigDict(serialize_by_alias=True, ser_json_inf_nan="strings")
 
 
 async def test_values_are_encoded_as_on_the_wire():
     ctx = StreamContext(collect=True)
-    value = {"model": Result(), "nan": float("nan"), "none": None}
+    value = {
+        "model": Result(),
+        "aliased": AliasedResult(),
+        "nan": float("nan"),
+        "none": None,
+    }
     handle = await ctx.begin_tool_call("search", value)
     await ctx.complete_tool_call(handle.toolCallId, value)
     await ctx.write_data("stats", value, id="s")
     parts = await assert_matches_client(ctx)
     assert parts[1]["output"] == {
-        "model": {"my_id": 1, "note": None},
+        "model": {"my_id": 1, "note": None, "score": None},
+        "aliased": {"myId": 1, "note": None, "score": "NaN"},
         "nan": None,
         "none": None,
     }
+
+
+async def test_rejected_source_is_not_recorded():
+    ctx = StreamContext(collect=True)
+    with pytest.raises(ValidationError):
+        await ctx.write_source("s1", "https://example.com", 1)  # type: ignore[arg-type]
+    record, _ = await recorded(ctx)
+    assert record.sources == record.parts == []
 
 
 async def test_error_closes_running_cards_in_the_parts():

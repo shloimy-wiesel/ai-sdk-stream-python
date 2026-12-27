@@ -26,6 +26,7 @@ _started: bool         # StartEvent emitted?
 _step_open: bool       # StartStepEvent emitted, FinishStepEvent not yet?
 _text_id: str | None   # Currently-open text part ID
 _reasoning_id: str | None  # Currently-open reasoning part ID
+_text_part / _reasoning_part: _OpenPart | None  # Its record; set and cleared with the ID
 _finished: bool        # finish()/abort()/error() called?
 ```
 

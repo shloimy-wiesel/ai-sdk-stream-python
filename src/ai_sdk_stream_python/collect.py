@@ -8,16 +8,20 @@ Useful for persisting the conversation turn to a database or audit log.
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
-from pydantic_core import to_jsonable_python
+from pydantic import TypeAdapter
 
 from .types import ToolUIPartState
 
 #: Lifecycle state of a collected tool call (the AI SDK ``ToolUIPart`` states).
 ToolCallState = ToolUIPartState
+
+
+_ANY: TypeAdapter[Any] = TypeAdapter(Any)
 
 
 @dataclass
@@ -106,10 +110,12 @@ PartRecord = (
 
 
 def _wire_json(value: Any, *, exclude_none: bool = False) -> Any:
-    """``value`` as the event models encode it, so saved parts equal streamed ones."""
-    return to_jsonable_python(
-        value, by_alias=False, exclude_none=exclude_none, inf_nan_mode="null"
-    )
+    """``value`` as the client received it.
+
+    Uses the events' own serializer: ``to_jsonable_python`` treats aliases and
+    NaN differently.
+    """
+    return json.loads(_ANY.dump_json(value, exclude_none=exclude_none))
 
 
 def _ui_part(part: PartRecord) -> dict[str, Any]:
@@ -169,8 +175,9 @@ class StreamRecord:
         the position where it opened: a tool call's output lands on its
         existing entry.  Tool calls, sources, files and data parts are the
         same objects as in their own lists.  Text removed by either
-        ``stream_exclude`` or ``store_exclude`` is left out.  Use
-        :meth:`to_ui_parts` to get them as AI SDK message parts.
+        ``stream_exclude`` or ``store_exclude`` is left out.  A data part
+        written again with the same id is a new entry here;
+        :meth:`to_ui_parts` merges them and returns AI SDK message parts.
     finish_reason:
         The finish reason passed to ``finish()``.  ``None`` if the stream
         was terminated via ``abort()`` without a proper finish.
@@ -234,7 +241,11 @@ class StreamRecord:
 
         Save them to show the message again as it was streamed.  A data part
         written again with the same name and ``id`` replaces the earlier one
-        in place, as in the client.
+        in place, as in the client.  Text and reasoning are always ``done``,
+        also after ``abort()`` or ``error()``.
+
+        Tool inputs and data are recorded by reference, so do not change them
+        after writing.
 
         Not included: preliminary tool outputs (a call without a final result
         keeps its input state), input that was still streaming when a call

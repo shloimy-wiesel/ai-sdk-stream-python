@@ -847,11 +847,12 @@ class StreamContext(Generic[_InfoT]):
         await self._ensure_step_open()
         await self._ensure_text_closed()
         await self._ensure_reasoning_closed()
-        if self._should_collect(collect) and self._record is not None:
+        should_collect = self._should_collect(collect)
+        self.write_event_to_stream(FileEvent(url=url, mediaType=media_type))
+        if should_collect and self._record is not None:
             self._record_part(
                 self._record.files, FileRecord(url=url, media_type=media_type)
             )
-        self.write_event_to_stream(FileEvent(url=url, mediaType=media_type))
 
     async def write_source(
         self,
@@ -869,14 +870,15 @@ class StreamContext(Generic[_InfoT]):
         context was created with ``collect=False`` raises ``RuntimeError``.
         """
         await self._ensure_started()
-        if self._should_collect(collect) and self._record is not None:
+        should_collect = self._should_collect(collect)
+        self.write_event_to_stream(
+            SourceUrlEvent(sourceId=source_id, url=url, title=title)
+        )
+        if should_collect and self._record is not None:
             self._record_part(
                 self._record.sources,
                 SourceRecord(source_id=source_id, url=url, title=title),
             )
-        self.write_event_to_stream(
-            SourceUrlEvent(sourceId=source_id, url=url, title=title)
-        )
 
     async def set_usage(
         self,
