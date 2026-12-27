@@ -310,7 +310,7 @@ def _handoff_names(agent: Any) -> set[str]:
     }
 
 
-def _raw_calls(data: Any, handoffs: set[str]) -> list[Any]:
+def _raw_calls(data: Any) -> list[Any]:
     """Some models only send completed items in the final response."""
     if _get(data, "type") == "response.output_item.done":
         items = [data.item]
@@ -318,12 +318,7 @@ def _raw_calls(data: Any, handoffs: set[str]) -> list[Any]:
         items = _get(data.response, "output") or []
     else:
         return []
-    return [
-        raw
-        for raw in items
-        if _get(raw, "type") in _RUN_TOOL_CALL_TYPES
-        and _get(raw, "name") not in handoffs
-    ]
+    return [raw for raw in items if _get(raw, "type") in _RUN_TOOL_CALL_TYPES]
 
 
 async def _write_usage(ctx: StreamContext[Any], result: Any) -> None:
@@ -482,8 +477,12 @@ async def consume_agent_stream(
                     if summary:
                         await ctx.write_reasoning(summary)
                 elif dtype in ("response.output_item.done", "response.completed"):
-                    for raw in _raw_calls(data, handoffs):
+                    for raw in _raw_calls(data):
                         provider_id = _call_id(raw)
+                        if _get(raw, "name") in handoffs:
+                            if provider_id:
+                                handoff_requests[provider_id] = _get(raw, "name")
+                            continue
                         if (
                             not provider_id
                             or ctx.has_open_tool_call(
@@ -524,6 +523,11 @@ async def consume_agent_stream(
                     provider_id = _call_id(item.raw_item)
                     if not provider_id or provider_id in resolved:
                         continue
+                    # The SDK reports a tool output for each unselected handoff.
+                    if provider_id in handoff_requests:
+                        handoff_requests.pop(provider_id)
+                        resolved.add(provider_id)
+                        continue
                     call_id = ctx.current_tool_call_id(provider_id)
                     # Approval resumes can supply only the output. The input
                     # is still on this context from the interrupted run.
@@ -540,7 +544,7 @@ async def consume_agent_stream(
                         summary = _reasoning_summary(raw)
                         if summary:
                             await ctx.write_reasoning(summary)
-                elif name == "handoff_requested" and handoff_notes:
+                elif name == "handoff_requested":
                     handoff_requests[_call_id(item.raw_item) or ""] = _tool_name(item)
                 elif name == "handoff_occured":
                     call_id = _call_id(item.raw_item) or ""
@@ -558,7 +562,7 @@ async def consume_agent_stream(
                 elif name in _MCP_EVENTS and on_mcp_event is not None:
                     await _maybe_await(on_mcp_event(event, ctx))
                 # message_output_created: already streamed via text deltas.
-        if not ctx.is_finished:
+        if handoff_notes and not ctx.is_finished:
             for name in handoff_requests.values():
                 await _write_note(ctx, f"Handoff requested: {name}")
         if nested is not None:
@@ -574,7 +578,10 @@ async def consume_agent_stream(
     finally:
         unregister()
         if nested is not None and nested._ctx is ctx:
-            nested.close()
+            if not failed and not ctx.is_finished and _get(result, "interruptions"):
+                nested._pause()
+            else:
+                nested.close()
         if failed and not ctx.is_finished:
             for call_id in opened_tools:
                 if ctx.has_open_tool_call(call_id):
@@ -1084,8 +1091,8 @@ class NestedAgentTranscripts:
                 run, _get(data.item, "id"), _reasoning_summary(data.item)
             )
         elif dtype in ("response.output_item.done", "response.completed"):
-            for raw in _raw_calls(data, run.handoffs):
-                if _call_id(raw):
+            for raw in _raw_calls(data):
+                if _call_id(raw) and _get(raw, "name") not in run.handoffs:
                     run.add_tool(raw, _get(raw, "name") or "tool")
 
     # ── Publishing ────────────────────────────────────────────────────────
@@ -1184,11 +1191,21 @@ class NestedAgentTranscripts:
         run.cancel_timer()
         run.finish_parts()
         final = run.snapshot()
-        final["result"] = result.output
+        # A structured child return value may contain fields omitted by the
+        # SDK when constructing the parent's function_call_output.
+        final["result"] = to_jsonable_python(
+            _get(item.raw_item, "output", result.output)
+        )
         self._ctx.publish_tool_snapshot(run.wire_id, final, final=True)
         self._open_calls.discard(call_id)
         del self._runs[call_id]
         return True
+
+    def _pause(self) -> None:
+        """Retain live child parts across an SDK approval interruption."""
+        for run in self._runs.values():
+            self._publish(run)
+        self._closed = True
 
     def close(self) -> None:
         """

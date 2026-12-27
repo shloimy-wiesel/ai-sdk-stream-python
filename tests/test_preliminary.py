@@ -6,7 +6,12 @@ import pytest
 from stream_helpers import collect
 
 from ai_sdk_stream_python import StreamContext
-from ai_sdk_stream_python.events import ToolOutputAvailableEvent, ToolOutputErrorEvent
+from ai_sdk_stream_python.events import (
+    ToolInputAvailableEvent,
+    ToolInputStartEvent,
+    ToolOutputAvailableEvent,
+    ToolOutputErrorEvent,
+)
 
 
 def outputs(events: list[dict]) -> list[tuple[object, bool | None]]:
@@ -164,6 +169,15 @@ async def test_terminal_outputs_require_open_input_and_never_repeat():
     assert events[0]["type"] == "start"
     assert outputs(events) == [("done", None)]
     assert not any(e["type"] == "tool-output-error" for e in events)
+
+
+async def test_typed_input_events_allow_high_level_completion():
+    ctx = StreamContext()
+    await ctx.write(ToolInputStartEvent(toolCallId="c", toolName="fetch"))
+    await ctx.write(ToolInputAvailableEvent(toolCallId="c", toolName="fetch", input={}))
+    await ctx.complete_tool_call("c", "ok")
+    await ctx.finish()
+    assert outputs(await collect(ctx)) == [("ok", None)]
 
 
 async def test_rejected_input_cannot_mutate_finished_record():

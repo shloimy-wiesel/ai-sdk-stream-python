@@ -502,9 +502,11 @@ part: `id` is `"subagent_<call_id>"`, and `data` is the envelope plus
   never appeared (e.g. a deeper agent wired to the same callback) are only
   logged.
 - When `consume_agent_stream` ends, unfinished child transcripts are marked
-  failed and late callbacks are ignored. Calls awaiting approval keep their
-  input card. Resume with the same `StreamContext` and `NestedAgentTranscripts`
-  before finishing the stream, so the SDK's output can resolve that card.
+  failed and late callbacks are ignored. An SDK approval interruption pauses
+  the transcript instead, including approvals inside a child. Resume with the
+  same `StreamContext` and `NestedAgentTranscripts` before finishing the stream.
+  If you abandon the paused run, call `transcripts.close()` to fail pending
+  child transcripts.
 - Nested events that cannot be attributed to one call are dropped with a logged
   warning. This covers events with no originating tool call, and calls whose id
   is the SDK's shared `__fake_id__` placeholder.

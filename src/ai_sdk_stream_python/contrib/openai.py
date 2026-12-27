@@ -158,7 +158,10 @@ def _assistant_messages(
 def _tool_result_content(output: Any) -> str:
     # A sub-agent transcript envelope is UI-only: send the model the result
     # it originally received, not the whole transcript.
-    output = unwrap_subagent_output(output)
+    result = unwrap_subagent_output(output)
+    if result is not output and isinstance(result, str):
+        return result
+    output = result
     return json.dumps(output) if output is not None else ""
 
 

@@ -841,7 +841,7 @@ class TestConvertToOpenAIMessages:
         assert result[1] == {
             "role": "tool",
             "tool_call_id": "tc1",
-            "content": '"concise result"',
+            "content": "concise result",
         }
 
     def test_preliminary_output_is_omitted_from_model_history(self):

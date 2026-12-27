@@ -110,6 +110,27 @@ class ToolCallHandle:
     toolName: str
 
 
+class _EventStream(AsyncGenerator[str, None]):
+    """Forward generator operations, including close before the first read."""
+
+    def __init__(
+        self, events: AsyncGenerator[str, None], disconnect: Callable[[], None]
+    ) -> None:
+        self._events = events
+        self._disconnect = disconnect
+
+    async def asend(self, value: None) -> str:
+        return await self._events.asend(value)
+
+    async def athrow(self, *args: Any) -> str:
+        return await self._events.athrow(*args)
+
+    async def aclose(self) -> None:
+        # An unstarted async generator skips its finally block on aclose().
+        self._disconnect()
+        await self._events.aclose()
+
+
 class StreamContext(Generic[_InfoT]):
     """
     A stateful context for producing a Vercel AI SDK v6 UIMessageStream.
@@ -314,6 +335,14 @@ class StreamContext(Generic[_InfoT]):
         if self._finished:
             raise RuntimeError("Cannot write to a finished StreamContext")
         self._queue.put_nowait(ev)
+        # Low-level typed input events can be followed by high-level writes.
+        if isinstance(ev, (ToolInputStartEvent, ToolInputAvailableEvent)):
+            self._tool_ids.setdefault(ev.toolCallId, ev.toolCallId)
+            self._open_tool_calls.setdefault(ev.toolCallId, None)
+        elif isinstance(ev, ToolOutputErrorEvent) or (
+            isinstance(ev, ToolOutputAvailableEvent) and not ev.preliminary
+        ):
+            self._open_tool_calls.pop(ev.toolCallId, None)
 
     # ── Lifecycle ensure-helpers (async) ──────────────────────────────────────
 
@@ -583,6 +612,7 @@ class StreamContext(Generic[_InfoT]):
         ``await write_preliminary_tool_output(...)``, which takes a copy.
         """
         self._require_open_tool_call(tool_call_id)
+        tc = self._open_tool_calls[tool_call_id]
         self.write_event_to_stream(
             ToolOutputAvailableEvent(
                 toolCallId=tool_call_id,
@@ -590,9 +620,7 @@ class StreamContext(Generic[_InfoT]):
                 preliminary=None if final else True,
             )
         )
-        tc = self._open_tool_calls.get(tool_call_id)
         if final:
-            self._open_tool_calls.pop(tool_call_id, None)
             if tc is not None:
                 tc.output = output
                 tc.state = "output-available"
@@ -618,16 +646,16 @@ class StreamContext(Generic[_InfoT]):
         part to keep a snapshot visible and ``partial`` for the tool record.
         """
         self._require_open_tool_call(tool_call_id)
+        tc = self._open_tool_calls[tool_call_id]
         if data_part is not None:
             self._emit_data(
                 data_part,
                 transient=False,
-                collect=self._open_tool_calls.get(tool_call_id) is not None,
+                collect=tc is not None,
             )
         self.write_event_to_stream(
             ToolOutputErrorEvent(toolCallId=tool_call_id, errorText=error)
         )
-        tc = self._open_tool_calls.pop(tool_call_id, None)
         if tc is not None:
             tc.error = error
             tc.state = "output-error"
@@ -906,7 +934,7 @@ class StreamContext(Generic[_InfoT]):
 
     # ── SSE async generator ───────────────────────────────────────────────────
 
-    async def stream(self) -> AsyncGenerator[str, None]:
+    def stream(self) -> AsyncGenerator[str, None]:
         """
         Async generator of SSE-encoded strings.
 
@@ -921,6 +949,14 @@ class StreamContext(Generic[_InfoT]):
         The generator runs until ``finish()`` (or ``abort()``) is called by
         the background task.
         """
+        return _EventStream(self._stream_events(), self._disconnect)
+
+    def _disconnect(self) -> None:
+        if not self._finished and not self._disconnected:
+            self._disconnected = True
+            self._cancel_disconnected_tasks()
+
+    async def _stream_events(self) -> AsyncGenerator[str, None]:
         try:
             while True:
                 ev = await self._queue.get()
@@ -929,9 +965,7 @@ class StreamContext(Generic[_InfoT]):
                     return
                 yield ev.encode()
         finally:
-            if not self._finished:
-                self._disconnected = True
-                self._cancel_disconnected_tasks()
+            self._disconnect()
 
 
 __all__ = ["StreamContext", "ToolCallHandle", "OnFinishCallback"]

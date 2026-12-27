@@ -19,7 +19,14 @@ from stream_helpers import collect
 
 pytest.importorskip("agents")
 
-from agents import Agent, AgentToolStreamEvent, MaxTurnsExceeded, RunConfig, Runner
+from agents import (
+    Agent,
+    AgentToolStreamEvent,
+    MaxTurnsExceeded,
+    RunConfig,
+    Runner,
+    function_tool,
+)
 from agents.items import (
     HandoffCallItem,
     HandoffOutputItem,
@@ -51,6 +58,7 @@ from openai.types.responses import (
 from openai.types.responses.response_function_web_search import ActionSearch
 from openai.types.responses.response_reasoning_item import Summary
 from openai.types.responses.response_usage import OutputTokensDetails
+from pydantic import BaseModel
 
 from ai_sdk_stream_python import StreamContext
 from ai_sdk_stream_python.contrib.openai_agents import (
@@ -613,6 +621,14 @@ async def test_disconnect_before_adapter_registration():
     await asyncio.wait_for(task, 1)
     assert run.cancelled
     assert ctx.record is not None and ctx.record.text == "loading"
+
+
+async def test_close_before_reading_any_frames():
+    ctx = StreamContext()
+    await ctx.stream().aclose()
+    run = FakeRun([], hang=True)
+    await asyncio.wait_for(consume_agent_stream(run, ctx), 1)  # type: ignore[arg-type]
+    assert run.cancelled and ctx.is_disconnected
 
 
 async def test_stream_exception_marks_active_parent_and_child_tools_failed():
@@ -1495,6 +1511,8 @@ async def test_reused_call_id_gets_a_fresh_transcript():
 
 async def test_final_snapshot_owns_mutable_results_and_ignores_duplicate_outputs():
     result = {"values": [1]}
+    outer = tool_output("c", result)
+    outer.item.raw_item["output"] = result
 
     async def mutate() -> None:
         result["values"].append(2)
@@ -1505,7 +1523,7 @@ async def test_final_snapshot_owns_mutable_results_and_ignores_duplicate_outputs
             tool_called("c", "research", {}),
             child(tool_called("inner", "fetch", {})),
             child(tool_output("inner", result)),
-            tool_output("c", result),
+            outer,
             mutate,
             tool_output("c", "duplicate"),
         ]
@@ -1756,21 +1774,97 @@ async def test_approval_resume_uses_the_original_card():
         assert sum(not event.get("preliminary") for event in outputs) == 1
 
 
-async def test_real_handoff_does_not_open_a_tool_card():
+async def test_child_approval_preserves_active_transcript():
+    @function_tool(needs_approval=True)
+    def fetch() -> str:
+        return "approved"
+
+    def child_turn(items: Any):
+        if any(
+            isinstance(i, dict) and i.get("type") == "function_call_output"
+            for i in items
+        ):
+            return ["after"], [_out_message("after")]
+        return ["before"], [_out_message("before"), fn_call("inner", "fetch")]
+
+    def parent_turn(items: Any):
+        deltas, output = _parent_turn(items)
+        return deltas, output[:1]
+
+    ctx = StreamContext(collect=True)
+    nested = NestedAgentTranscripts(ctx)
+    config = RunConfig(tracing_disabled=True)
+    child = Agent(name="Researcher", model=ScriptedModel(child_turn), tools=[fetch])
+    tool = child.as_tool("research", "Research", on_stream=nested.on_stream)
+    parent = Agent(name="Main", model=ScriptedModel(parent_turn), tools=[tool])
+    run = Runner.run_streamed(parent, "go", run_config=config)
+    await consume_agent_stream(run, ctx, nested=nested)
+    assert len(run.interruptions) == 1
+    assert ctx.has_open_tool_call("call_a")
+    state = run.to_state()
+    state.approve(run.interruptions[0])
+    resumed = Runner.run_streamed(parent, state, run_config=config)
+    await consume_agent_stream(resumed, ctx, nested=nested)
+    await ctx.finish()
+    events = await collect(ctx)
+    assert "tool-output-error" not in types(events)
+    assert types(events).count("tool-input-start") == 1
+    final = tool_outputs(events, "call_a")[-1]["output"]
+    assert child_texts(final) == ["before", "after"]
+    assert final["result"] == "after"
+    tools = [
+        part for part in final["message"]["parts"] if part["type"] == "dynamic-tool"
+    ]
+    assert [part["output"] for part in tools] == ["approved"]
+
+
+@pytest.mark.parametrize("handoff_notes", [True, False])
+async def test_real_handoff_does_not_open_a_tool_card(handoff_notes: bool):
     helper = Agent(name="Helper", model=ScriptedModel(_child_turn))
+    other = Agent(name="Other", model=ScriptedModel(_child_turn))
     parent = Agent(
         name="Main",
-        model=ScriptedModel(lambda _: ([], [fn_call("call_h", "transfer_to_helper")])),
-        handoffs=[helper],
+        model=ScriptedModel(
+            lambda _: (
+                [],
+                [
+                    fn_call("call_h", "transfer_to_helper"),
+                    fn_call("call_o", "transfer_to_other"),
+                ],
+            )
+        ),
+        handoffs=[helper, other],
     )
     ctx = StreamContext(collect=True)
     run = Runner.run_streamed(parent, "go", run_config=RunConfig(tracing_disabled=True))
-    await consume_agent_stream(run, ctx, handoff_notes=False)
+    await consume_agent_stream(run, ctx, handoff_notes=handoff_notes)
     await ctx.finish()
     events = await collect(ctx)
-    assert "reasoning-delta" not in types(events)
+    assert types(events).count("reasoning-delta") == int(handoff_notes)
+    assert "text-delta" in types(events)
     assert "tool-input-start" not in types(events)
     assert ctx.record is not None and not ctx.record.tool_calls
+
+
+async def test_structured_subagent_result_uses_model_facing_output():
+    class Structured(BaseModel):
+        value: str
+        internal: str
+
+        def __str__(self):
+            return self.value
+
+    def script(t: NestedAgentTranscripts) -> list[Any]:
+        child = nested_via(t, RESEARCHER, fn_call("p", "research"))
+        return [
+            tool_called("p", "research", {}),
+            child(text("visible")),
+            tool_output("p", Structured(value="compact", internal="extra")),
+        ]
+
+    events, _, _ = await run_nested(script)
+    assert tool_outputs(events, "p")[-1]["output"]["result"] == "compact"
+    assert "extra" not in json.dumps(events)
 
 
 async def test_custom_tool_object_uses_sdk_serialization():
