@@ -341,28 +341,69 @@ def _raw_delta(data: Any) -> _Delta | None:
 _ACTIVE_TOOLS = "openai_agents"
 
 
+@dataclass(frozen=True)
+class _RunUpdate:
+    """Interpret SDK run items once for all three renderers."""
+
+    name: str
+    item: Any
+    call_id: str
+    tool_name: str | None = None
+    is_output: bool = False
+    handoff: dict[str, str | None] | None = None
+
+    @property
+    def note(self) -> str:
+        if self.tool_name:
+            return f"Calling {self.tool_name}"
+        if self.handoff:
+            return f"Handing off to {self.handoff['to'] or 'another agent'}"
+        if self.name == "message_output_created":
+            return _message_text(self.item.raw_item)
+        return ""
+
+
 @dataclass
-class _ToolSearch:
-    """Map SDK tool discovery items to the ordinary call/output lifecycle."""
+class _RunItems:
+    """Normalize run items, pairing tool discovery requests and responses."""
 
-    pending: set[str] = field(default_factory=set)
+    searches: set[str] = field(default_factory=set)
 
-    def normalize(self, event: Any) -> tuple[str, Any]:
+    def interpret(self, event: Any) -> _RunUpdate:
+        name, item = self._normalize(event)
+        call_id = _call_id(_get(item, "raw_item")) or ""
+        if name == "tool_called":
+            return _RunUpdate(name, item, call_id, tool_name=_tool_name(item))
+        if name == "tool_output":
+            return _RunUpdate(name, item, call_id, is_output=True)
+        if name == "handoff_occured":
+            return _RunUpdate(
+                name,
+                item,
+                call_id,
+                handoff={
+                    "from": _get(_get(item, "source_agent"), "name"),
+                    "to": _get(_get(item, "target_agent"), "name"),
+                },
+            )
+        return _RunUpdate(name, item, call_id)
+
+    def _normalize(self, event: Any) -> tuple[str, Any]:
         name, item = event.name, event.item
         if name == "tool_search_called":
             raw = _dump(item.raw_item)
             call_id = _call_id(raw) or _make_id()
-            self.pending.add(call_id)
+            self.searches.add(call_id)
             return "tool_called", _SearchItem({**raw, "call_id": call_id})
         if name == "tool_search_output_created":
             raw = _dump(item.raw_item)
             call_id = _get(raw, "call_id")
             # Server-side search can omit call_id on both items. Their item
             # IDs differ; only one outstanding search can be paired safely.
-            if not call_id and len(self.pending) == 1:
-                call_id = next(iter(self.pending))
-            if call_id in self.pending:
-                self.pending.remove(call_id)
+            if not call_id and len(self.searches) == 1:
+                call_id = next(iter(self.searches))
+            if call_id in self.searches:
+                self.searches.remove(call_id)
                 return "tool_output", _SearchItem({**raw, "call_id": call_id})
             logger.warning("Ignoring unmatched tool search result %r", call_id)
         return name, item
@@ -413,13 +454,28 @@ def _restored_call(result: Any, provider_id: str) -> Any:
     )
 
 
-@dataclass
-class _FlatInvocation:
-    """Local tool IDs and search items belong to one SDK invocation."""
+@dataclass(eq=False)
+class _Invocation:
+    """An SDK call and its execution copies share one set of child cards."""
 
+    raw: Any
+    owner: _Run | None = None
+    aliases: list[Any] = field(default_factory=list)
     # Child call ID → open cards, oldest first.
     calls: dict[str, list[str]] = field(default_factory=dict)
-    search: _ToolSearch = field(default_factory=_ToolSearch)
+    items: _RunItems = field(default_factory=_RunItems)
+    resumable: bool = False
+    retired: bool = False
+
+    def retire(self) -> None:
+        self.owner = None
+        self.retired = True
+        self.resumable = False
+        self.calls.clear()
+        self.items.searches.clear()
+
+
+_Callback = Callable[["AgentToolStreamEvent"], Awaitable[None]]
 
 
 @dataclass(eq=False)
@@ -430,7 +486,9 @@ class _Run:
     # Provider IDs of its calls, and wire IDs of their unresolved cards.
     calls: set[str] = field(default_factory=set)
     pending: set[str] = field(default_factory=set)
-    search: _ToolSearch = field(default_factory=_ToolSearch)
+    items: _RunItems = field(default_factory=_RunItems)
+    deferred: list[tuple[_Callback, AgentToolStreamEvent]] = field(default_factory=list)
+    callback_error: Exception | None = None
     unregister_pause: Callable[[], None] | None = None
 
     def track(self, provider_id: str, wire_id: str) -> None:
@@ -453,17 +511,10 @@ class _AgentTools:
     started: bool = False
     # Unresolved flat child cards.
     pending: set[str] = field(default_factory=set)
-    flat: dict[int, _FlatInvocation] = field(default_factory=dict)
     callback_error: Exception | None = None
-    origins: dict[int, Any] = field(default_factory=dict)
-    retired: dict[int, Any] = field(default_factory=dict)
-    restored: dict[int, Any] = field(default_factory=dict)
-    # The subset of origins called by the top-level agent.
-    parents: dict[int, Any] = field(default_factory=dict)
-    # Calls carried over an approval pause, best match first.
-    suspended: list[Any] = field(default_factory=list)
-    # Origins that have received a callback.
-    called: set[int] = field(default_factory=set)
+    origins: dict[int, _Invocation] = field(default_factory=dict)
+    parents: dict[str, _Invocation] = field(default_factory=dict)
+    unrouted: set[str] = field(default_factory=set)
 
     @property
     def idle(self) -> bool:
@@ -481,95 +532,130 @@ class _AgentTools:
                 paused.end_pause()
                 run.calls |= paused.calls
                 run.pending |= paused.pending
+                run.deferred.extend(paused.deferred)
+                run.items.searches.update(paused.items.searches)
+                for invocation in set(self.origins.values()):
+                    if invocation.owner is paused:
+                        invocation.owner = run
+                        invocation.resumable = bool(invocation.calls)
+                for item in items or ():
+                    raw = _get(item, "raw_item")
+                    if _get(item, "type") != "tool_call_item":
+                        continue
+                    original = self.parents.get(_get(raw, "call_id"))
+                    if (
+                        original
+                        and original.owner is run
+                        and _same_call(original.raw, raw)
+                    ):
+                        # RunState.from_string recreates even the historical items.
+                        if id(raw) not in self.origins:
+                            self.alias(original, raw)
+                        original.resumable = True
         self.active.append(run)
+        self.bind_executing_calls(run)
         return run
 
     def pause(self, run: _Run, unregister: Callable[[], None]) -> None:
         self.active.remove(run)
         self.paused.append(run)
         run.unregister_pause = unregister
-        # The consumer can see several copies of one call. Prefer the one its
-        # callbacks used, then the latest: the SDK's execution input.
-        originals = {
-            id(raw): raw
-            for raw in map(self.origin_for, reversed(self.origins.values()))
-        }
-        self.suspended = sorted(
-            originals.values(), key=lambda raw: id(raw) not in self.called
-        )
 
-    def restore(self, call: Any) -> None:
-        """Expect callbacks for a call paused in an earlier request."""
-        self.remember_parent(call)
-        self.suspended.append(call)
+    async def replay(self, run: _Run) -> None:
+        deferred, run.deferred = run.deferred, []
+        for callback, payload in deferred:
+            await callback(payload)
 
-    def _executing(self) -> list[Any]:
-        return [call for run in self.active for call in _executing_calls(run.result)]
+    def alias(self, invocation: _Invocation, call: Any) -> None:
+        # Retain copies to prevent reuse of their Python object IDs.
+        invocation.aliases.append(call)
+        self.origins[id(call)] = invocation
 
-    def origin_for(self, call: Any) -> Any:
-        return self.restored.get(id(call), call)
+    def remember_parent(self, run: _Run, call: Any, *, restored: bool = False) -> None:
+        invocation = self.origins.get(id(call))
+        if invocation is None or invocation.retired:
+            # A model may emit the same object again as a new invocation.
+            invocation = self.origins[id(call)] = _Invocation(call)
+        invocation.owner = run
+        invocation.resumable = restored
+        self.parents[_get(call, "call_id")] = invocation
 
-    def remember_parent(self, call: Any) -> None:
-        """Record a call made by the top-level agent."""
-        # A model may emit the same object again as a new invocation.
-        self.retired.pop(id(call), None)
-        self.parents[id(call)] = call
-        self.remember(call)
-
-    def remember(self, call: Any) -> None:
-        # Retain the object while this request lives so Python cannot reuse
-        # its identity for a later invocation with the same provider ID.
-        self.origins[id(call)] = call
-
-    def admit(self, call: Any) -> bool:
-        """Ignore callbacks for completed runs, even after the next run opens."""
-        if (self.started and not self.active) or any(
-            _get(call, "call_id") in run.calls for run in self.paused
-        ):
-            return False
-        if call is not None:
-            if id(call) in self.retired:
-                return False
-            executing = self._executing()
-            if any(call is known for known in executing):
-                self.remember_parent(call)
-            original = self.origin_for(call)
-            if self.suspended and id(call) not in self.called:
-                original = self._resumed_from(call, executing) or call
-                if original is not call:
-                    self.restored[id(call)] = original
-            self.suspended = [raw for raw in self.suspended if raw is not original]
-            self.called.update((id(call), id(original)))
-            self.remember(call)
-        return True
-
-    def _resumed_from(self, call: Any, executing: list[Any]) -> Any:
-        """The call that *call* continues when the SDK rebuilt it on resume."""
-        # A deeper agent can repeat the signature of a paused top-level call.
-        ambiguous = any(_same_call(known, call) for known in executing)
-        for raw in self.suspended:
-            if raw is call:
-                return raw
-            if _same_call(raw, call) and (
-                not ambiguous or (id(raw) in self.parents) == (id(call) in self.parents)
+    def bind_executing_calls(self, run: _Run) -> None:
+        # A deeper agent can repeat a paused parent's entire signature. Reserve
+        # the parent's execution object before matching outstanding flat cards.
+        for raw in _executing_calls(run.result):
+            parent = self.parents.get(_get(raw, "call_id"))
+            if (
+                parent is not None
+                and parent.owner is run
+                and _same_call(parent.raw, raw)
             ):
-                return raw
-        return None
+                if id(raw) not in self.origins:
+                    self.alias(parent, raw)
+                parent.resumable = False
+
+    def admit(
+        self, payload: AgentToolStreamEvent, callback: _Callback
+    ) -> _Invocation | None:
+        """Match exact SDK identities first, then unambiguous restored calls."""
+        call = payload.get("tool_call")
+        call_id = _get(call, "call_id")
+        if self.started and self.idle:
+            return None
+        if not call_id or call_id == _FAKE_CALL_ID:
+            agent = _get(payload.get("agent"), "name") or "agent"
+            if agent not in self.unrouted:
+                self.unrouted.add(agent)
+                logger.warning(
+                    "Dropping nested events from %r: no unique originating tool call id",
+                    agent,
+                )
+            return None
+        if id(call) not in self.origins:
+            for run in self.active:
+                self.bind_executing_calls(run)
+        invocation = self.origins.get(id(call))
+        if invocation is not None and invocation.retired:
+            return None
+        paused = next(
+            (
+                r
+                for r in self.paused
+                if call_id in r.calls
+                or (invocation is not None and invocation.owner is r)
+            ),
+            None,
+        )
+        if not self.active and len(self.paused) == 1:
+            paused = self.paused[0]
+        if paused is not None:
+            # Runner.run_streamed can start delivering events before the
+            # resumed consumer can inspect its restored RunState.
+            paused.deferred.append((callback, payload))
+            return None
+        if invocation is None:
+            candidates = {
+                entry
+                for entry in self.origins.values()
+                if entry.resumable
+                and entry.owner in self.active
+                and _same_call(entry.raw, call)
+            }
+            if len(candidates) == 1:
+                invocation = candidates.pop()
+                self.alias(invocation, call)
+            else:
+                invocation = self.origins[id(call)] = _Invocation(call)
+        if invocation.owner is None and len(self.active) == 1:
+            invocation.owner = self.active[0]
+        invocation.resumable = False
+        return invocation
 
     def finish_parent(self, run: _Run, provider_id: str, wire_id: str) -> None:
         run.pending.discard(wire_id)
         run.calls.discard(provider_id)
-        self._retire_parents({provider_id})
-
-    def _retire_parents(self, provider_ids: set[str]) -> None:
-        for key, raw in list(self.parents.items()):
-            if _call_id(raw) in provider_ids:
-                del self.parents[key]
-                self.retired[key] = raw
-                self.origins.pop(key, None)
-                self.called.discard(key)
-                self.flat.pop(key, None)
-                self.restored.pop(key, None)
+        if parent := self.parents.pop(provider_id, None):
+            parent.retire()
 
     async def finish_handoff(
         self, ctx: StreamContext[Any], run: _Run, provider_id: str, output: Any
@@ -581,35 +667,38 @@ class _AgentTools:
         self.finish_parent(run, provider_id, wire_id)
         return True
 
-    def flat_invocation(self, call: Any) -> _FlatInvocation:
-        return self.flat.setdefault(id(self.origin_for(call)), _FlatInvocation())
-
     async def apply_flat(
         self,
         ctx: StreamContext[Any],
-        invocation: _FlatInvocation,
-        name: str,
-        item: Any,
+        invocation: _Invocation,
+        update: _RunUpdate,
         detect: ToolErrorDetector,
     ) -> None:
-        local_id = _call_id(item.raw_item) or ""
+        local_id = update.call_id
         try:
-            if name == "tool_called":
-                wire_id = await _begin_tool(ctx, item, _make_id())
+            if update.tool_name:
+                wire_id = await _begin_tool(ctx, update.item, _make_id())
                 if ctx.has_open_tool_call(wire_id):
                     invocation.calls.setdefault(local_id, []).append(wire_id)
                     self.pending.add(wire_id)
             elif cards := invocation.calls.get(local_id):
                 wire_id = cards.pop(0)
-                await _resolve_tool(ctx, wire_id, _output_result(item, detect))
+                await _resolve_tool(ctx, wire_id, _output_result(update.item, detect))
                 self.pending.discard(wire_id)
+                if not cards:
+                    del invocation.calls[local_id]
         except Exception as exc:
             # The SDK logs and swallows callback failures. Surface the
             # original exception to the consumer before parent success.
-            self.callback_error = exc
+            if invocation.owner is not None:
+                invocation.owner.callback_error = exc
+            else:
+                self.callback_error = exc
             raise
 
-    def raise_pending(self) -> None:
+    def raise_pending(self, run: _Run) -> None:
+        if run.callback_error is not None:
+            raise run.callback_error
         if self.callback_error is not None:
             raise self.callback_error
 
@@ -627,25 +716,20 @@ class _AgentTools:
         run.pending.clear()
         if self.idle:
             cards |= self.pending
-        else:
-            for key, raw in self.parents.items():
-                if _call_id(raw) in run.calls and key in self.flat:
-                    for children in self.flat[key].calls.values():
-                        cards.update(children)
+        for invocation in set(self.origins.values()):
+            if self.idle or invocation.owner is run:
+                for children in invocation.calls.values():
+                    cards.update(children)
+                invocation.retire()
         self.pending -= cards
         if fail and not ctx.is_finished:
             for call_id in cards:
                 if ctx.has_open_tool_call(call_id):
                     ctx.fail_tool_call_nowait(call_id, "Tool run did not complete")
-        self._retire_parents(run.calls)
+        for provider_id in run.calls:
+            self.parents.pop(provider_id, None)
         if self.idle:
-            self.retired.update(self.origins)
-            self.origins.clear()
-            self.flat.clear()
-            self.restored.clear()
             self.parents.clear()
-            self.suspended.clear()
-            self.called.clear()
             self.callback_error = None
 
 
@@ -851,11 +935,13 @@ async def consume_agent_stream(
             ):
                 continue
             run.track(provider_id, await _begin_tool(ctx, item))
-            tools.restore(raw)
+            tools.remember_parent(run, raw, restored=True)
             if nested is not None:
                 nested._parent_started(provider_id, raw)
+        tools.bind_executing_calls(run)
+        await tools.replay(run)
         async for event in result.stream_events():
-            tools.raise_pending()
+            tools.raise_pending(run)
             if ctx.is_finished or ctx.is_disconnected:
                 break
 
@@ -900,7 +986,7 @@ async def consume_agent_stream(
                             continue
                         if not provider_id or provider_id in resolved:
                             continue
-                        tools.remember_parent(raw)
+                        tools.remember_parent(run, raw)
                         if not ctx.has_open_tool_call(
                             ctx.current_tool_call_id(provider_id)
                         ):
@@ -922,11 +1008,12 @@ async def consume_agent_stream(
                 await ctx.new_step()
 
             elif event.type == "run_item_stream_event":
-                name, item = run.search.normalize(event)
-                if name == "tool_called":
+                change = run.items.interpret(event)
+                name, item = change.name, change.item
+                if change.tool_name:
                     if _get(item.raw_item, "type") == "function_call":
-                        tools.remember_parent(item.raw_item)
-                    provider_id = _call_id(item.raw_item) or ""
+                        tools.remember_parent(run, item.raw_item)
+                    provider_id = change.call_id
                     if not ctx.has_open_tool_call(
                         ctx.current_tool_call_id(provider_id)
                     ):
@@ -940,8 +1027,8 @@ async def consume_agent_stream(
                         nested._parent_started(
                             provider_id, item.raw_item, fallback=True
                         )
-                elif name == "tool_output":
-                    provider_id = _call_id(item.raw_item)
+                elif change.is_output:
+                    provider_id = change.call_id
                     if not provider_id or provider_id in resolved:
                         continue
                     # The SDK reports a tool output for each unselected handoff.
@@ -971,24 +1058,22 @@ async def consume_agent_stream(
                         if summary:
                             await ctx.write_reasoning(summary)
                 elif name == "handoff_requested":
-                    handoff_requests[_call_id(item.raw_item) or ""] = _tool_name(item)
-                elif name == "handoff_occured":
-                    call_id = _call_id(item.raw_item) or ""
+                    handoff_requests[change.call_id] = _tool_name(item)
+                elif change.handoff:
+                    call_id = change.call_id
                     handoff_requests.pop(call_id, None)
                     if await tools.finish_handoff(
                         ctx, run, call_id, _get(item.raw_item, "output")
                     ):
                         resolved.add(call_id)
                     if handoff_notes:
-                        target = getattr(item, "target_agent", None)
-                        target_name = getattr(target, "name", None) or "another agent"
-                        await _write_note(ctx, f"Handing off to {target_name}")
+                        await _write_note(ctx, change.note)
                 elif name in _MCP_EVENTS and on_mcp_event is not None:
                     await _maybe_await(on_mcp_event(event, ctx))
                     if ctx.is_finished or ctx.is_disconnected:
                         break
                 # message_output_created: already streamed via text deltas.
-        tools.raise_pending()
+        tools.raise_pending(run)
         if handoff_notes and not ctx.is_finished:
             for name in handoff_requests.values():
                 await _write_note(ctx, f"Handoff requested: {name}")
@@ -1070,28 +1155,18 @@ def agent_tool_stream_handler(
         if ctx.is_finished or ctx.is_disconnected:
             return
         tools = _active_tools(ctx)
-        if not tools.admit(payload.get("tool_call")):
+        invocation = tools.admit(payload, on_stream)
+        if invocation is None:
             return
         event = payload["event"]
         if event.type != "run_item_stream_event":
             return
         agent_name = getattr(payload.get("agent"), "name", None) or "agent"
-        invocation = tools.flat_invocation(payload.get("tool_call"))
-        name, item = invocation.search.normalize(event)
-
-        if nested_tool_calls and name in ("tool_called", "tool_output"):
-            await tools.apply_flat(ctx, invocation, name, item, detect)
-        elif name == "tool_called":
-            await _write_note(ctx, f"[{agent_name}] Calling {_tool_name(item)}")
-        elif name == "message_output_created":
-            text = _message_text(item.raw_item)
-            if text:
-                await _write_note(ctx, f"[{agent_name}] {text}")
-        elif name == "handoff_occured":
-            target = getattr(getattr(item, "target_agent", None), "name", None)
-            await _write_note(
-                ctx, f"[{agent_name}] Handing off to {target or 'another agent'}"
-            )
+        change = invocation.items.interpret(event)
+        if nested_tool_calls and (change.tool_name or change.is_output):
+            await tools.apply_flat(ctx, invocation, change, detect)
+        elif note := change.note:
+            await _write_note(ctx, f"[{agent_name}] {note}")
 
     return on_stream
 
@@ -1184,7 +1259,7 @@ class _ChildRun:
     # Reasoning item id → key of the summary/content part last streamed into it.
     reasoning_keys: dict[str, tuple[Any, ...]] = field(default_factory=dict)
     tools: dict[str, ToolUIPart] = field(default_factory=dict)
-    search: _ToolSearch = field(default_factory=_ToolSearch)
+    items: _RunItems = field(default_factory=_RunItems)
     handoffs: set[str] = field(default_factory=set)
     new_step: bool = True
     dirty: bool = False
@@ -1332,25 +1407,22 @@ class _ChildRun:
             return False
         if event.type != "run_item_stream_event":
             return False
-        name, item = self.search.normalize(event)
+        change = self.items.interpret(event)
+        name, item = change.name, change.item
         raw = getattr(item, "raw_item", None)
         if name == "message_output_created":
             self._done_message(raw)
         elif name == "reasoning_item_created":
             self._done_reasoning(raw)
-        elif name == "tool_called":
-            self.add_tool(raw, _tool_name(item))
-        elif name == "tool_output":
+        elif change.tool_name:
+            self.add_tool(raw, change.tool_name)
+        elif change.is_output:
             self.resolve_tool(item)
-        elif name == "handoff_occured":
-            tool = self.tools.get(_call_id(raw) or "")
+        elif change.handoff:
+            tool = self.tools.get(change.call_id)
             if tool is not None and tool.state == "input-available":
                 _resolve_part(tool, _ToolSuccess(_get(raw, "output")))
-            source = getattr(getattr(item, "source_agent", None), "name", None)
-            target = getattr(getattr(item, "target_agent", None), "name", None)
-            self.add(
-                DataUIPart(type="data-handoff", data={"from": source, "to": target})
-            )
+            self.add(DataUIPart(type="data-handoff", data=change.handoff))
         return True
 
     def snapshot(self) -> dict[str, Any]:
@@ -1510,30 +1582,20 @@ class NestedAgentTranscripts:
         # Consumers using this instance, including runs paused for approval.
         self._consumers: list[_Run] = []
         self._closed = False
-        self._unrouted: set[str] = set()
 
     # ── SDK callback ──────────────────────────────────────────────────────
 
     async def on_stream(self, payload: AgentToolStreamEvent) -> None:
         """``Agent.as_tool(on_stream=...)`` callback."""
-        if self._closed or self._ctx.is_finished:
+        if self._closed or self._ctx.is_finished or self._ctx.is_disconnected:
             return
         agent_name = getattr(payload.get("agent"), "name", None) or "agent"
-        call = payload.get("tool_call")
-        if self._tools is not None:
-            if not self._tools.admit(call):
-                return
-            call = self._tools.origin_for(call)
-        call_id = _get(call, "call_id")
-        if not call_id or call_id == _FAKE_CALL_ID:
-            if agent_name not in self._unrouted:
-                self._unrouted.add(agent_name)
-                logger.warning(
-                    "Dropping nested events from %r: no unique originating "
-                    "tool call id",
-                    agent_name,
-                )
+        tools = self._tools or _active_tools(self._ctx)
+        invocation = tools.admit(payload, self.on_stream)
+        if invocation is None:
             return
+        call = invocation.raw
+        call_id = _get(call, "call_id")
         # A deeper agent can reuse a sibling's call ID. The SDK supplies the
         # originating function call with every callback, including on resume.
         origin = self._open_calls.get(call_id)
@@ -1699,8 +1761,6 @@ class NestedAgentTranscripts:
         for child in self._runs.values():
             if child.origin.call_id in run.calls:
                 self._publish(child)
-        assert self._tools is not None
-        self._closed = not any(r in self._tools.active for r in self._consumers)
 
     def close(self) -> None:
         """

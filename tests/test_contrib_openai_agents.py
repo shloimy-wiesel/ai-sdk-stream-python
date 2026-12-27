@@ -1127,7 +1127,10 @@ async def test_abandoning_paused_transcripts_closes_flat_cards_too():
     assert types(await collect(ctx)).count("tool-output-error") == 2
 
 
-async def test_paused_sibling_keeps_its_identity_while_completed_calls_retire():
+@pytest.mark.parametrize("early", [False, True])
+async def test_paused_sibling_keeps_its_identity_while_completed_calls_retire(
+    early: bool,
+):
     ctx = StreamContext(collect=True)
     nested = NestedAgentTranscripts(ctx, throttle=0)
     a = fn_call("a", "research")
@@ -1137,6 +1140,8 @@ async def test_paused_sibling_keeps_its_identity_while_completed_calls_retire():
     )
     child = nested_via(nested, RESEARCHER, b)
     unrelated = nested_via(nested, RESEARCHER, b.model_copy())
+    if early:
+        await unrelated(text("unmatched"))()
     first = FakeRun(
         [
             RawResponsesStreamEvent(
@@ -1148,7 +1153,7 @@ async def test_paused_sibling_keeps_its_identity_while_completed_calls_retire():
             ),
             flat(message("first", RESEARCHER)),
             child(text("partial")),
-            unrelated(text("unmatched")),
+            *([] if early else [unrelated(text("unmatched"))]),
             tool_output("a", "done"),
         ]
     )
@@ -1172,6 +1177,38 @@ async def test_paused_sibling_keeps_its_identity_while_completed_calls_retire():
     assert ctx.record is not None
     _, card = ctx.record.tool_calls
     assert child_texts(card.output) == ["partial correct"]
+
+
+@pytest.mark.parametrize("parent", [None, fn_call("__fake_id__", "research")])
+async def test_unattributed_flat_activity_is_dropped(parent, caplog):
+    ctx = StreamContext(collect=True)
+    child = nested_via(
+        agent_tool_stream_handler(ctx, nested_tool_calls=True), RESEARCHER, parent
+    )
+    await child(tool_called("inner", "fetch", {}))()
+    await child(tool_output("inner", "unattributed"))()
+    await ctx.finish()
+    assert ctx.record is not None and not ctx.record.tool_calls
+    assert caplog.text.count("no unique originating tool call id") == 1
+
+
+async def test_completing_parent_does_not_retire_identical_deeper_invocation():
+    ctx = StreamContext(collect=True)
+    handler = agent_tool_stream_handler(ctx, nested_tool_calls=True)
+    parent = fn_call("p", "research")
+    other = nested_via(handler, RESEARCHER, parent.model_copy())
+    run = FakeRun(
+        [
+            call_item_done(parent),
+            other(tool_called("inner", "fetch", {})),
+            tool_output("p", "done"),
+            other(tool_output("inner", "still active")),
+        ]
+    )
+    await consume_agent_stream(run, ctx)  # type: ignore[arg-type]
+    await ctx.finish()
+    assert ctx.record is not None
+    assert [card.output for card in ctx.record.tool_calls] == ["done", "still active"]
 
 
 async def test_child_first_flat_tool_cannot_claim_parent_id():
@@ -2095,25 +2132,41 @@ def _normalize(lines: list[str]) -> list[str]:
     return out
 
 
-async def test_approval_resume_uses_the_original_card():
+@pytest.mark.parametrize("serialized", [False, True])
+@pytest.mark.parametrize("early", [False, True])
+async def test_approval_resume_uses_the_original_card(serialized: bool, early: bool):
     ctx = StreamContext(collect=True)
     nested = NestedAgentTranscripts(ctx)
     config = RunConfig(tracing_disabled=True)
     child = Agent(name="Researcher", model=ScriptedModel(_child_turn))
+    both_done = asyncio.Event()
+    completed = set()
+
+    async def on_stream(payload: AgentToolStreamEvent) -> None:
+        await nested.on_stream(payload)
+        if getattr(payload["event"], "name", None) == "message_output_created":
+            completed.add(payload["tool_call"].call_id)
+            if len(completed) == 2:
+                both_done.set()
+
     tool = child.as_tool(
         tool_name="research",
         tool_description="Research",
         needs_approval=True,
-        on_stream=nested.on_stream,
+        on_stream=on_stream,
     )
     parent = Agent(name="Main", model=ScriptedModel(_parent_turn), tools=[tool])
     run = Runner.run_streamed(parent, "go", run_config=config)
     await consume_agent_stream(run, ctx, nested=nested)
     state = run.to_state()
+    if serialized:
+        state = await RunState.from_string(parent, state.to_string())
     assert len(run.interruptions) == 2
-    for interruption in run.interruptions:
+    for interruption in state.get_interruptions():
         state.approve(interruption)
     resumed = Runner.run_streamed(parent, state, run_config=config)
+    if early:
+        await asyncio.wait_for(both_done.wait(), 10)
     await consume_agent_stream(resumed, ctx, nested=nested)
     await ctx.finish()
     events = await collect(ctx)
@@ -2151,11 +2204,12 @@ async def test_approved_tool_raising_closes_original_card():
 
 
 async def run_child_approval(
-    stop: str, *, flat: bool = False
+    stop: str, *, flat: bool = False, deep: bool = False
 ) -> tuple[list[dict], StreamContext]:
     # SDK 0.19.1 looks up pending approvals by call signature across runs.
     # Give each abandoned approval its own ID, as a provider would.
-    parent_id = f"approval_{'flat' if flat else 'nested'}_{stop}"
+    scope = "flat" if flat else "nested"
+    parent_id = f"approval_{scope}_{stop}_{'deep' if deep else 'direct'}"
 
     @function_tool(needs_approval=True)
     def fetch() -> str:
@@ -2188,6 +2242,18 @@ async def run_child_approval(
     )
     config = RunConfig(tracing_disabled=True)
     child = Agent(name="Researcher", model=ScriptedModel(child_turn), tools=[fetch])
+    if deep:
+
+        def middle_turn(items: Any):
+            if "function_call_output" in str(items):
+                return ["middle"], [_out_message("middle")]
+            return [], [fn_call("deep", "delegate", {"input": "alpha"})]
+
+        child = Agent(
+            name="Middle",
+            model=ScriptedModel(middle_turn),
+            tools=[child.as_tool("delegate", "Delegate", on_stream=callback)],
+        )
     tool = child.as_tool("research", "Research", on_stream=callback)
     parent = Agent(name="Main", model=ScriptedModel(parent_turn), tools=[tool])
     run = Runner.run_streamed(parent, "go", run_config=config)
@@ -2196,17 +2262,19 @@ async def run_child_approval(
     async def work(ctx: StreamContext) -> None:
         await consume_agent_stream(run, ctx, nested=nested)
         paused.set()
-        if stop not in ("resume", "detector"):
+        if stop not in ("resume", "restore", "detector"):
             await asyncio.Event().wait()
         state = run.to_state()
-        state.approve(run.interruptions[0])
+        if stop == "restore":
+            state = await RunState.from_string(parent, state.to_string())
+        state.approve(state.get_interruptions()[0])
         resumed = Runner.run_streamed(parent, state, run_config=config)
         await consume_agent_stream(resumed, ctx, nested=nested)
 
     task = await ctx.run(work)
     await asyncio.wait_for(paused.wait(), 30)
     assert len(run.interruptions) == 1
-    if stop in ("resume", "detector"):
+    if stop in ("resume", "restore", "detector"):
         await task
     else:
         assert ctx.has_open_tool_call(parent_id)
@@ -2221,12 +2289,24 @@ async def run_child_approval(
     return await collect(ctx), ctx
 
 
-@pytest.mark.parametrize("stop", ["resume", "cancel", "detector"])
+@pytest.mark.parametrize("stop", ["resume", "restore"])
+async def test_flat_grandchild_approval_keeps_original_cards(stop: str):
+    events, ctx = await run_child_approval(stop, flat=True, deep=True)
+    assert ctx.record is not None
+    assert "tool-output-error" not in types(events)
+    assert sorted(card.output for card in ctx.record.tool_calls) == [
+        "after",
+        "approved",
+        "middle",
+    ]
+
+
+@pytest.mark.parametrize("stop", ["resume", "restore", "cancel", "detector"])
 async def test_flat_child_approval_resolves_both_cards(stop: str):
     events, ctx = await run_child_approval(stop, flat=True)
     assert ctx.record is not None
     parent, child = ctx.record.tool_calls
-    if stop == "resume":
+    if stop in ("resume", "restore"):
         assert (parent.output, child.output) == ("after", "approved")
     else:
         assert types(events).count("tool-output-error") == 2
@@ -2235,10 +2315,10 @@ async def test_flat_child_approval_resolves_both_cards(stop: str):
             assert events[-1] == {"type": "error", "errorText": "detector exploded"}
 
 
-@pytest.mark.parametrize("stop", ["resume", "abort", "disconnect", "cancel"])
+@pytest.mark.parametrize("stop", ["resume", "restore", "abort", "disconnect", "cancel"])
 async def test_child_approval_preserves_active_transcript(stop: str):
     events, ctx = await run_child_approval(stop)
-    if stop != "resume":
+    if stop not in ("resume", "restore"):
         retained = next(
             e["data"] for e in events if e["type"] == "data-subagent-transcript"
         )

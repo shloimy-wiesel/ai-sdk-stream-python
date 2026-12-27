@@ -161,7 +161,11 @@ export function ToolCard({
           <div className="mt-2 space-y-2 border-l pl-3">
             {transcript.message.parts.map((part, index) => (
               <ChildPart
-                key={`${transcript.message.id}-${index}`}
+                key={
+                  part.type === "dynamic-tool"
+                    ? `tool-${part.toolCallId}`
+                    : `${transcript.message.id}-${index}`
+                }
                 part={part}
               />
             ))}

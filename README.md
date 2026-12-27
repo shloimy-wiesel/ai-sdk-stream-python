@@ -530,6 +530,10 @@ part: `id` is `"subagent_<call_id>"`, and `data` is the envelope plus
   failed and late callbacks are ignored. An SDK approval interruption pauses
   the transcript instead, including approvals inside a child. Resume with the
   same `StreamContext` and `NestedAgentTranscripts` before finishing the stream.
+  You can restore the SDK's `RunState` from a string within that request. The
+  adapter buffers callbacks until the resumed consumer starts. Give pending
+  calls distinct IDs across nesting levels so reconstructed calls can be
+  matched unambiguously.
   Aborting or closing the stream preserves the partial transcript. To abandon
   the paused run while keeping the stream open, call `transcripts.close()`.
   If a later request answers the approval, see "Approvals across requests" above;
