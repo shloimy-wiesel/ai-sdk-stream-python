@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 
 
 class BaseEvent(BaseModel):
@@ -108,15 +108,33 @@ class ToolInputAvailableEvent(BaseEvent):
 
 
 class ToolOutputAvailableEvent(BaseEvent):
+    """Tool result.  ``preliminary=True`` marks an intermediate snapshot.
+
+    The AI SDK replaces the tool part's ``output`` with each chunk it receives
+    for the same ``toolCallId``; a preliminary chunk keeps the part "running"
+    until a final (non-preliminary) chunk arrives.
+    """
+
     type: Literal["tool-output-available"] = "tool-output-available"
     toolCallId: str
     output: Any
+    preliminary: bool | None = None
+
+    def encode(self) -> str:
+        # A null result is still a result; the output key is required.
+        exclude = {"preliminary"} if self.preliminary is None else set()
+        return "data: " + self.model_dump_json(exclude=exclude) + "\n\n"
 
 
 class ToolOutputErrorEvent(BaseEvent):
     type: Literal["tool-output-error"] = "tool-output-error"
     toolCallId: str
-    error: str
+    errorText: str = Field(validation_alias=AliasChoices("errorText", "error"))
+
+    @property
+    def error(self) -> str:
+        """Compatibility with the pre-v6 Python field name."""
+        return self.errorText
 
 
 # ── Sources ────────────────────────────────────────────────────────────────────

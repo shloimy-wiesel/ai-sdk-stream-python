@@ -65,6 +65,9 @@ async def my_work(ctx):
 uv add ai-sdk-stream-python
 # or
 pip install ai-sdk-stream-python
+
+# with the OpenAI Agents SDK adapter
+pip install "ai-sdk-stream-python[agents]"
 ```
 
 ---
@@ -148,10 +151,14 @@ await ctx.write_text("Here is the answer…")
 
 # Tool calls
 handle = await ctx.begin_tool_call("searchDocs", {"query": "hello"})
-result = await my_search(query)
-await ctx.complete_tool_call(handle.toolCallId, result)
-# or on error:
-await ctx.fail_tool_call(handle.toolCallId, "timeout")
+# Optional progress: each update replaces the previous snapshot.
+await ctx.write_preliminary_tool_output(handle.toolCallId, {"status": "searching"})
+try:
+    result = await my_search("hello")
+except TimeoutError:
+    await ctx.fail_tool_call(handle.toolCallId, "timeout")
+else:
+    await ctx.complete_tool_call(handle.toolCallId, result)
 
 # Source citations
 await ctx.write_source("doc-1", "https://example.com/doc", "My Doc")
@@ -159,6 +166,11 @@ await ctx.write_source("doc-1", "https://example.com/doc", "My Doc")
 # Finish (closes all open parts/steps, emits finish + [DONE])
 await ctx.finish(finish_reason="stop")
 ```
+
+Use `handle.toolCallId` for all input updates, progress, and the final result.
+The first call keeps its provider ID. Reusing an ID after completion opens a
+new card with a generated ID. Opening the same ID twice concurrently or
+writing a result without an open call raises `RuntimeError`.
 
 ### `new_step()` — when to use it
 
@@ -215,7 +227,8 @@ response = StreamingResponse(
 record = ctx.record
 # record.text        → "Here is the answer."
 # record.reasoning   → "Let me think…"
-# record.tool_calls  → [ToolCallRecord(tool_name="search", input={...}, output={...})]
+# record.tool_calls  → [ToolCallRecord(tool_name="search", input={...}, output={...},
+#                                      state="output-available")]
 # record.sources     → [SourceRecord(source_id="s1", url="https://example.com", title="My Doc")]
 # record.finish_reason → "stop"
 # record.step_count  → 1
@@ -223,6 +236,19 @@ record = ctx.record
 # Serialize to a plain dict for DB storage:
 await db.insert(record.to_dict())
 ```
+
+Preliminary tool outputs never count as results: they are stored in
+`ToolCallRecord.preliminary_output`, while `output` and `state` change only on
+`complete_tool_call` / `fail_tool_call` (`tc.is_complete` tells them apart).
+`complete_tool_call` clears `preliminary_output`, since the final output replaces
+it. When the tool fails, the last snapshot is kept. Calling
+`write_preliminary_tool_output` before the part starts or after it is resolved
+raises `RuntimeError`.
+
+**Migration from 0.4.x:** AI SDK v6 requires `errorText` on `tool-output-error`.
+If you parse SSE or `ToolOutputErrorEvent.model_dump()` directly, read `errorText`
+instead of `error`. Python constructors still accept `error=`, and the `.error`
+property and `ToolCallRecord.error` remain available.
 
 `ctx.record` is `None` when `collect=False` (the default). The record is built incrementally as events are emitted, and is fully available after `finish()` completes.
 
@@ -313,6 +339,222 @@ async def generate(query: str, docs: list, *, ctx: StreamContext) -> None:
 ```
 
 See `example/` for a full runnable example.
+
+---
+
+## OpenAI Agents SDK
+
+`contrib.openai_agents` streams an [OpenAI Agents SDK](https://github.com/openai/openai-agents-python)
+run (`Runner.run_streamed`) through `StreamContext`. It covers text, reasoning,
+parallel tool calls (matched by `call_id`), handoffs, nested agents-as-tools and usage.
+The optional `agents` extra installs `openai-agents>=0.19.1`.
+
+```python
+from agents import Agent, Runner
+from fastapi import APIRouter
+from fastapi.responses import StreamingResponse
+from ai_sdk_stream_python import ChatRequest, StreamContext, TextUIPart
+from ai_sdk_stream_python.contrib.openai_agents import (
+    agent_tool_stream_handler,
+    consume_agent_stream,
+)
+
+router = APIRouter()
+researcher = Agent(name="Researcher")
+
+
+@router.post("/chat")
+async def chat(request: ChatRequest) -> StreamingResponse:
+    ctx = StreamContext()
+    research = researcher.as_tool(
+        tool_name="research",
+        tool_description="Research a topic",
+        on_stream=agent_tool_stream_handler(ctx),  # nested run → reasoning notes
+    )
+    agent = Agent(name="Assistant", tools=[research])
+
+    async def work(ctx: StreamContext) -> None:
+        user_input = "".join(
+            p.text for p in request.messages[-1].parts if isinstance(p, TextUIPart)
+        )
+        result = Runner.run_streamed(agent, user_input)
+        await consume_agent_stream(result, ctx)
+
+    await ctx.run(work)  # owns start / finish / error
+    return ctx.response()
+```
+
+| Agents SDK event | Written as |
+|---|---|
+| `response.output_text.delta` | `write_text` |
+| `response.reasoning_text.delta` / `response.reasoning_summary_text.delta` / Chat Completions `reasoning_content` | `write_reasoning` |
+| `response.output_item.done` or `response.completed` (a `function_call`) | `begin_tool_call` — the card opens here, while the tool runs |
+| `tool_called` / `tool_output` | `begin_tool_call` (calls not opened above) / `complete_tool_call` or `fail_tool_call` |
+| `tool_search_called` / `tool_search_output_created` | tool card with the search arguments and discovered tools |
+| `handoff_requested` / `handoff_occured` | one reasoning note per handoff (`handoff_notes=False` to disable) |
+| `agent_updated_stream_event` | `new_step()` |
+| `mcp_list_tools`, `mcp_approval_*` | ignored unless `on_mcp_event=` is passed |
+| end of stream | `set_usage` from `result.context_wrapper.usage` |
+
+Notes:
+
+- **Tool errors.** The SDK reports a raising tool as an ordinary string output
+  (from the tool's `failure_error_function`). By default, exception objects and the
+  SDK's default failure, timeout and approval rejection messages become
+  `tool-output-error`. For custom messages or successful output that matches
+  one of those strings, pass `detect_tool_error=lambda item: ...`. A shell
+  command timeout or nonzero exit retains partial output in `errorText`. A run
+  exception also fails any tools still executing. For Python return objects
+  that cannot be encoded as JSON, the adapter uses the SDK's serialized output.
+- **CustomTool exceptions.** The SDK turns exceptions from a raw-string
+  `CustomTool` into ordinary text with no failure status. Import
+  `with_custom_tool_errors` from `ai_sdk_stream_python.contrib.openai_agents`
+  and pass `tools=[with_custom_tool_errors(my_tool)]` to the agent. This
+  returns a copy that marks failures in SDK-only metadata so the default
+  detector can distinguish an exception from an identical successful result.
+  The model sees the original SDK output in both cases.
+- **When the card appears.** The SDK queues `tool_called` only once the step's
+  tools have *returned*, so a card built from it alone would pop up already
+  finished. Calls the SDK runs itself (`function_call`) are therefore opened
+  from the raw item the model emits, and show as running for as long as the
+  tool takes. Hosted calls (web search, MCP, …) carry their own result and are
+  still opened and resolved from `tool_called`. Configured handoffs are
+  excluded from raw tool cards.
+- **Nested agents.** `agent_tool_stream_handler(ctx)` keeps sub-agent output out of
+  the answer text. It writes whole-item reasoning notes (`[Researcher] Calling search`)
+  so individual tokens from parallel runs stay together. Pass
+  `nested_tool_calls=True` to render inner tool calls as their own tool parts instead.
+  These flat child cards get generated IDs so they cannot claim parent or sibling IDs.
+- **Live sub-agent transcripts.** See below.
+- **Cancellation.** Closing or cancelling `ctx.stream()` early, cancelling the
+  producer, or calling `ctx.abort()` stops an active agent run with `result.cancel()`.
+  Use `ctx.response()` with FastAPI or Starlette to guarantee cleanup if the
+  ASGI server fails to send headers before reading the first event. A plain
+  `StreamingResponse(ctx.stream(), ...)` can leave cleanup to garbage collection
+  in that case.
+  Producers that don't use the adapter keep running after a disconnect, so
+  `on_finish` can still save the complete response.
+- **Approvals across requests.** When a run stops for approval, finishing the
+  stream leaves its card at `input-available`. Save `result.to_state()`, and in
+  the next request pass the resumed run and a new `StreamContext` to
+  `consume_agent_stream`: it reopens the waiting cards under the same tool call
+  IDs. Pass the original `message_id` to `StreamContext` if your client continues
+  the same assistant message.
+- **Several runs.** Concurrent runs can share one `StreamContext` (and one
+  `NestedAgentTranscripts`). Each run closes only its own cards. Their text goes
+  into the same text part, and their call IDs must differ.
+- Exceptions from the run (`MaxTurnsExceeded`, guardrail tripwires) propagate, so
+  `ctx.run()` turns them into an `error` event.
+
+### Live sub-agent transcripts
+
+`NestedAgentTranscripts` streams each agent-as-tool's transcript (text,
+reasoning, nested tool calls and handoffs) **inside its own tool card**, using
+AI SDK [preliminary tool results](https://ai-sdk.dev/docs/agents/subagents#streaming-subagent-progress).
+It is request-scoped: create one per `StreamContext` and wire it into both the
+tool and the consumer.
+
+```python
+from ai_sdk_stream_python.contrib.openai_agents import NestedAgentTranscripts
+
+ctx = StreamContext()
+transcripts = NestedAgentTranscripts(ctx)  # throttle=0.1s by default
+research = researcher.as_tool(
+    tool_name="research",
+    tool_description="Research a topic",
+    on_stream=transcripts.on_stream,
+)
+agent = Agent(name="Assistant", tools=[research])
+
+async def work(ctx: StreamContext) -> None:
+    result = Runner.run_streamed(agent, user_input)
+    await consume_agent_stream(result, ctx, nested=transcripts)
+
+await ctx.run(work)
+```
+
+While the sub-agent runs, its tool part receives `tool-output-available`
+chunks with `preliminary: true`. Each one is a full snapshot:
+
+```json
+{
+  "kind": "subagent", "version": 1, "agentName": "Researcher",
+  "message": {
+    "id": "child_call_research_1", "role": "assistant",
+    "parts": [
+      {"type": "step-start"},
+      {"type": "dynamic-tool", "toolName": "search", "toolCallId": "call_1",
+       "state": "output-available", "input": {"q": "…"}, "output": "…"},
+      {"type": "text", "text": "Findings so far…", "state": "streaming"}
+    ]
+  }
+}
+```
+
+When the tool returns, the final (non-preliminary) output has the same
+envelope plus `"result"`, the value the parent model received.
+
+> **Send `result`, not the envelope, back to the model.** The final envelope is
+> what message history stores as the tool output. `convert_to_openai_messages`
+> unwraps it for you. If you convert history any other way, call
+> `unwrap_subagent_output(part.output)` first (or, with the AI SDK's
+> `convertToModelMessages`, replace `output` with `output.result` when
+> `output.kind === "subagent"`). Otherwise the model receives the sub-agent's
+> whole transcript, including its reasoning and nested tool outputs, on the next
+> turn.
+
+If the tool fails, or the run ends before it returns (cancellation, a sibling's
+error), the card gets a `tool-output-error`. The AI SDK drops a part's `output`
+on error, so the transcript so far is also sent as a `data-subagent-transcript`
+part: `id` is `"subagent_<call_id>"`, and `data` is the envelope plus
+`"toolCallId"`. It is also kept in `ToolCallRecord.preliminary_output`.
+
+- Calls are keyed by the originating `tool_call.call_id`, so parallel calls of
+  the same agent stay separate, even when their child item ids collide.
+  The adapter matches the SDK's originating call object to distinguish deeper
+  calls with identical arguments and IDs. Use unique call IDs across runs: SDK
+  0.19.1 can reuse a pending approval for an identical call signature.
+- Pass `include_reasoning=False` to `NestedAgentTranscripts` to omit the child's
+  reasoning from both the UI and the collected transcript.
+- Nothing goes into the parent's text/reasoning parts, and the stream still
+  ends with one `finish` / `[DONE]`.
+- The parent tool part opens as soon as the model has emitted the call (see
+  "When the card appears" above), so a snapshot has somewhere to go while the
+  sub-agent is still working. Any that arrive before it are held. While tokens stream,
+  the adapter sends at most one snapshot per `throttle` seconds per call, plus a
+  trailing flush. It flushes again on every completed child item.
+- Exceptions inside the callback, which the SDK would otherwise swallow, fail
+  that card and are re-raised from `consume_agent_stream`. `ctx.run()` then
+  reports them as an `error` event. Errors from child runs whose parent card
+  never appeared (e.g. a deeper agent wired to the same callback) are only
+  logged.
+- When `consume_agent_stream` ends, unfinished child transcripts are marked
+  failed and late callbacks are ignored. An SDK approval interruption pauses
+  the transcript instead, including approvals inside a child. Resume with the
+  same `StreamContext` and `NestedAgentTranscripts` before finishing the stream.
+  You can restore the SDK's `RunState` from a string within that request. The
+  adapter buffers callbacks until the resumed consumer starts. Give pending
+  calls distinct IDs across nesting levels so reconstructed calls can be
+  matched unambiguously.
+  Aborting or closing the stream preserves the partial transcript. To abandon
+  the paused run while keeping the stream open, call `transcripts.close()`.
+  If a later request answers the approval, see "Approvals across requests" above;
+  the resumed transcript then starts from the resume.
+- Nested events that cannot be attributed to one call are dropped with a logged
+  warning. This covers events with no originating tool call, and calls whose id
+  is the SDK's shared `__fake_id__` placeholder.
+
+See the [example tool card](example/frontend/components/tool-card.tsx) for rendering
+with `useChat`. It checks `part.preliminary` on `output-available` and looks up
+failed transcripts by `toolCallId`.
+
+To replay the success and failure fixtures through the AI SDK v6 chunk schema
+and `readUIMessageStream`, run from `example/frontend` after `npm ci`:
+
+```bash
+node ../../tests/fixtures/verify_nested_fixture.mjs
+node ../../tests/fixtures/verify_nested_failure_fixture.mjs
+```
 
 ---
 

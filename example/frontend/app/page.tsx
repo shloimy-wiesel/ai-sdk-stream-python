@@ -1,7 +1,7 @@
 "use client";
 
 import { useChat } from "@ai-sdk/react";
-import { DefaultChatTransport, getToolName, isToolUIPart } from "ai";
+import { DefaultChatTransport, isToolUIPart } from "ai";
 import { PenSquareIcon } from "lucide-react";
 import { useState } from "react";
 import {
@@ -20,6 +20,7 @@ import {
   PromptInputSubmit,
   PromptInputTextarea,
 } from "@/components/ai-elements/prompt-input";
+import { ToolCard } from "@/components/tool-card";
 import { Button } from "@/components/ui/button";
 import {
   Tooltip,
@@ -103,17 +104,12 @@ function ChatInterface() {
                       );
                     }
                     if (isToolUIPart(part)) {
-                      const toolName = getToolName(part);
                       return (
-                        <div
-                          className="rounded border px-3 py-2 text-muted-foreground text-xs"
-                          data-testid={`tool-part-${toolName}`}
-                          key={`${message.id}-tool-${i}`}
-                        >
-                          <span className="font-medium">{toolName}</span>
-                          {" · "}
-                          <span>{part.state}</span>
-                        </div>
+                        <ToolCard
+                          key={part.toolCallId}
+                          parts={message.parts}
+                          tool={part}
+                        />
                       );
                     }
                     return null;
