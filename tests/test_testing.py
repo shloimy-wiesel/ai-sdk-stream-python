@@ -5,10 +5,8 @@ Tests for ai_sdk_stream_python.testing — the ready-made fake stream helpers.
 from __future__ import annotations
 
 import json
-import os
-import sys
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+from stream_helpers import collect
 
 from ai_sdk_stream_python import StreamContext
 from ai_sdk_stream_python.testing import (
@@ -23,12 +21,7 @@ from ai_sdk_stream_python.testing import (
 
 async def _events(ctx: StreamContext, **kwargs) -> list[dict]:
     await ctx.run(lambda c: test_stream(c, delay=0, **kwargs))
-    events = []
-    async for chunk in ctx.stream():
-        if chunk.strip() == "data: [DONE]":
-            break
-        events.append(json.loads(chunk.removeprefix("data: ").strip()))
-    return events
+    return await collect(ctx)
 
 
 def _joined(events: list[dict], type_: str) -> str:
@@ -140,11 +133,7 @@ def test_not_collected_by_pytest():
 async def test_context_method():
     ctx = StreamContext(collect=True)
     await ctx.run(lambda c: c.test_stream(delay=0, reasoning=True, tool_calls=True))
-    types = []
-    async for chunk in ctx.stream():
-        if chunk.strip() == "data: [DONE]":
-            break
-        types.append(json.loads(chunk.removeprefix("data: ").strip())["type"])
+    types = [event["type"] for event in await collect(ctx)]
 
     assert types[-1] == "finish"
     assert "reasoning-start" in types

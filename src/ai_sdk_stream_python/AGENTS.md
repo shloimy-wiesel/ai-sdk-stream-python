@@ -117,7 +117,7 @@ All models use `ConfigDict(extra="allow")` for forward-compatibility.
 - `_AgentTools` (in `ctx._adapter_state`, never `ctx.store`) is shared by all consumers and callbacks of one context. Each `consume_agent_stream` owns a `_Run`, so concurrent runs close only their own cards. An approval interruption moves the run to `paused`: `ctx.finish()` leaves its cards pending, while abort, error, disconnect and cancellation fail them. A resumed run adopts the paused one, or reopens the cards from `result.new_items` on a new context.
 - `with_custom_tool_errors(tool)` marks `CustomTool` exceptions, which the SDK otherwise turns into plain text.
 - On cancellation / external `ctx` finish → `result.cancel()`.
-- SDK types imported only under `TYPE_CHECKING`; `openai-agents` is in the `dev` group so pyright/tests resolve it.
+- Keep SDK annotations under `TYPE_CHECKING`. `_handoff_names()` imports `Handoff` lazily for configured handoffs so it can use the SDK's default naming rules. Verify the adapter imports without `openai-agents` installed.
 
 ## CONVENTIONS (THIS PACKAGE)
 

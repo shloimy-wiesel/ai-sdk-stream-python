@@ -8,12 +8,11 @@ instead of ``errorText``) fails here instead of in the browser.
 
 from __future__ import annotations
 
-import asyncio
-import json
 from typing import Any, Literal
 
 import pytest
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
+from stream_helpers import collect
 
 from ai_sdk_stream_python import StreamContext
 
@@ -209,13 +208,8 @@ def validate_chunk(chunk: dict[str, Any]) -> None:
 
 async def _run(producer) -> list[dict[str, Any]]:
     ctx = StreamContext()
-    asyncio.create_task(producer(ctx))
-    events = []
-    async for line in ctx.stream():
-        if line.strip() == "data: [DONE]":
-            break
-        events.append(json.loads(line.removeprefix("data: ")))
-    return events
+    await ctx.run(producer)
+    return await collect(ctx)
 
 
 async def test_tool_output_error_uses_error_text():

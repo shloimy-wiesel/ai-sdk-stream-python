@@ -98,7 +98,9 @@ from .events import (
 from .state import StateStore
 
 if TYPE_CHECKING:
-    from .testing import FakeToolCall
+    from typing_extensions import Unpack
+
+    from .testing import TestStreamOptions
 
 logger = logging.getLogger(__name__)
 
@@ -999,13 +1001,8 @@ class StreamContext(Generic[_InfoT]):
     async def test_stream(
         self,
         *,
-        reasoning: bool = False,
-        tool_calls: bool = False,
-        delay: float = 0.03,
-        text: str | None = None,
-        reasoning_text: str | None = None,
-        tools: list[FakeToolCall] | tuple[FakeToolCall, ...] | None = None,
         finish: bool = True,
+        **options: Unpack[TestStreamOptions],
     ) -> None:
         """
         Stream a fake, ready-made assistant response — no LLM needed.
@@ -1020,16 +1017,7 @@ class StreamContext(Generic[_InfoT]):
         """
         from .testing import test_stream
 
-        await test_stream(
-            self,
-            reasoning=reasoning,
-            tool_calls=tool_calls,
-            delay=delay,
-            text=text,
-            reasoning_text=reasoning_text,
-            tools=tools,
-            finish=finish,
-        )
+        await test_stream(self, finish=finish, **options)
 
     async def run(
         self, coro: Callable[[StreamContext[_InfoT]], Awaitable[None]]
