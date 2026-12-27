@@ -835,6 +835,9 @@ class StreamContext(Generic[_InfoT]):
         if effective_callback is not None and self._record is None:
             self._record = StreamRecord(message_id=self._message_id)
         await self._ensure_started()
+        if self._disconnect_tasks:
+            # A producer may still be paused for approval when its owner exits.
+            self._stop_producers()
         await self._ensure_step_closed()
         self._finished = True
         if self._record is not None:
@@ -877,7 +880,7 @@ class StreamContext(Generic[_InfoT]):
     def cancel_on_disconnect(
         self, before_stop: Callable[[], None] | None = None
     ) -> Callable[[], None]:
-        """Register the producer and its synchronous abort/error cleanup.
+        """Register the producer and its synchronous stream termination cleanup.
 
         Call the returned unregister function in the producer's finally block.
         """
@@ -894,6 +897,7 @@ class StreamContext(Generic[_InfoT]):
     def _stop_producers(self) -> None:
         # A terminal event makes further writes illegal. Give adapters a
         # chance to retain their last buffered snapshot before closing cards.
+        self._cancel_disconnected_tasks()
         for cleanup in tuple(self._disconnect_tasks.values()):
             if cleanup is not None:
                 try:
@@ -902,7 +906,6 @@ class StreamContext(Generic[_InfoT]):
                     logger.exception("Producer cleanup failed")
         for call_id in list(self._open_tool_calls):
             self.fail_tool_call_nowait(call_id, "Tool run did not complete")
-        self._cancel_disconnected_tasks()
 
     def _cancel_disconnected_tasks(self) -> None:
         # An adapter may be blocked waiting for the next provider event.
@@ -991,7 +994,7 @@ class StreamContext(Generic[_InfoT]):
     def _disconnect(self) -> None:
         if not self._finished and not self._disconnected:
             self._disconnected = True
-            self._cancel_disconnected_tasks()
+            self._stop_producers()
 
     async def _stream_events(self) -> AsyncGenerator[str, None]:
         try:

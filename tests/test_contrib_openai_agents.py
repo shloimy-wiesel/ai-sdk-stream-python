@@ -519,6 +519,7 @@ async def test_hosted_failure_and_null_child_success():
     assert tool_outputs(events, "ws_1")[0]["type"] == "tool-output-error"
     parts = tool_outputs(events, "p")[-1]["output"]["message"]["parts"]
     assert parts[1]["state"] == "output-error"
+    assert parts[1]["input"]["query"] == "news"
     assert parts[2]["state"] == "output-available"
     assert parts[2]["output"] is None
 
@@ -1893,7 +1894,12 @@ async def test_approved_tool_raising_closes_original_card():
     assert ctx.record.tool_calls[0].state == "output-error"
 
 
-async def test_child_approval_preserves_active_transcript():
+@pytest.mark.parametrize("stop", ["resume", "abort", "disconnect", "cancel"])
+async def test_child_approval_preserves_active_transcript(stop: str):
+    # SDK 0.19.1 looks up pending approvals by call signature across runs.
+    # Give each abandoned approval its own ID, as a provider would.
+    parent_id = f"approval_{stop}"
+
     @function_tool(needs_approval=True)
     def fetch() -> str:
         return "approved"
@@ -1908,7 +1914,9 @@ async def test_child_approval_preserves_active_transcript():
 
     def parent_turn(items: Any):
         deltas, output = _parent_turn(items)
-        return deltas, output[:1]
+        if deltas:
+            return deltas, output
+        return [], [fn_call(parent_id, "research", {"input": "alpha"})]
 
     ctx = StreamContext(collect=True)
     nested = NestedAgentTranscripts(ctx)
@@ -1917,18 +1925,43 @@ async def test_child_approval_preserves_active_transcript():
     tool = child.as_tool("research", "Research", on_stream=nested.on_stream)
     parent = Agent(name="Main", model=ScriptedModel(parent_turn), tools=[tool])
     run = Runner.run_streamed(parent, "go", run_config=config)
-    await consume_agent_stream(run, ctx, nested=nested)
+    paused = asyncio.Event()
+
+    async def work(ctx: StreamContext) -> None:
+        await consume_agent_stream(run, ctx, nested=nested)
+        paused.set()
+        if stop != "resume":
+            await asyncio.Event().wait()
+        state = run.to_state()
+        state.approve(run.interruptions[0])
+        resumed = Runner.run_streamed(parent, state, run_config=config)
+        await consume_agent_stream(resumed, ctx, nested=nested)
+
+    task = await ctx.run(work)
+    await asyncio.wait_for(paused.wait(), 30)
     assert len(run.interruptions) == 1
-    assert ctx.has_open_tool_call("call_a")
-    state = run.to_state()
-    state.approve(run.interruptions[0])
-    resumed = Runner.run_streamed(parent, state, run_config=config)
-    await consume_agent_stream(resumed, ctx, nested=nested)
-    await ctx.finish()
+    if stop != "resume":
+        assert ctx.has_open_tool_call(parent_id)
+        if stop == "abort":
+            await ctx.abort()
+        elif stop == "cancel":
+            task.cancel()
+        else:
+            await ctx.stream().aclose()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 1)
+        events = await collect(ctx)
+        retained = next(
+            e["data"] for e in events if e["type"] == "data-subagent-transcript"
+        )
+        assert child_texts(retained) == ["before"]
+        assert types(events).count("tool-output-error") == 1
+        return
+    await task
     events = await collect(ctx)
     assert "tool-output-error" not in types(events)
     assert types(events).count("tool-input-start") == 1
-    final = tool_outputs(events, "call_a")[-1]["output"]
+    final = tool_outputs(events, parent_id)[-1]["output"]
     assert child_texts(final) == ["before", "after"]
     assert final["result"] == "after"
     tools = [
@@ -1998,6 +2031,41 @@ async def test_custom_tool_object_uses_sdk_serialization():
     assert ctx.record is not None
     assert ctx.record.tool_calls[0].output == "compact result"
     assert types(events)[-1] == "finish"
+
+
+async def test_deeper_agent_cannot_write_into_a_parallel_sibling():
+    ctx = StreamContext()
+    nested = NestedAgentTranscripts(ctx, throttle=0)
+
+    def research_turn(items: Any):
+        if "alpha" not in str(items):
+            return ["B-final"], [_out_message("B-final")]
+        if "function_call_output" in str(items):
+            return ["A-final"], [_out_message("A-final")]
+        return [], [fn_call("call_b", "deeper", {"input": "deep"})]
+
+    deep = Agent(
+        name="Deeper",
+        model=ScriptedModel(lambda _: (["A-only"], [_out_message("A-only")])),
+    )
+    researcher = Agent(
+        name="Researcher",
+        model=ScriptedModel(research_turn),
+        tools=[deep.as_tool("deeper", "Deep", on_stream=nested.on_stream)],
+    )
+    parent = Agent(
+        name="Main",
+        model=ScriptedModel(_parent_turn),
+        tools=[researcher.as_tool("research", "Research", on_stream=nested.on_stream)],
+    )
+    run = Runner.run_streamed(parent, "go", run_config=RunConfig(tracing_disabled=True))
+    await consume_agent_stream(run, ctx, nested=nested)
+    await ctx.finish()
+    events = await collect(ctx)
+    assert child_texts(tool_outputs(events, "call_a")[-1]["output"]) == ["A-final"]
+    outputs = tool_outputs(events, "call_b")
+    assert child_texts(outputs[-1]["output"]) == ["B-final"]
+    assert "A-only" not in json.dumps(outputs)
 
 
 async def test_real_runner_parallel_subagents_end_to_end():

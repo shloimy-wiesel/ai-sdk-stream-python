@@ -125,6 +125,8 @@ def _tool_input(raw: Any) -> dict[str, Any]:
     args = _get(raw, "arguments")
     if args is None:
         args = _get(raw, "input")
+    if args is None:
+        args = _dump(_get(raw, "action"))
     if isinstance(args, dict):
         return args
     if isinstance(args, str) and args:
@@ -442,12 +444,11 @@ async def consume_agent_stream(
     handoffs = _handoff_names(_get(result, "current_agent"))
     failed = False
 
-    unregister = ctx.cancel_on_disconnect(
-        nested.close if nested is not None and nested._ctx is ctx else None
-    )
+    unregister = None
     try:
         if nested is not None:
             nested._open(ctx)
+        unregister = ctx.cancel_on_disconnect(nested.close if nested else None)
         if ctx.is_finished or ctx.is_disconnected:
             result.cancel()
             return
@@ -512,7 +513,7 @@ async def consume_agent_stream(
                         )
                         opened_tools.add(handle.toolCallId)
                         if nested is not None:
-                            nested._parent_started(provider_id)
+                            nested._parent_started(provider_id, raw)
 
             elif event.type == "agent_updated_stream_event":
                 handoffs = _handoff_names(event.new_agent)
@@ -532,7 +533,7 @@ async def consume_agent_stream(
                         resolved.discard(provider_id)
                         opened_tools.add(call_id)
                         if nested is not None:
-                            nested._parent_started(provider_id)
+                            nested._parent_started(provider_id, item.raw_item)
                 elif name == "tool_output":
                     provider_id = _call_id(item.raw_item)
                     if not provider_id or provider_id in resolved:
@@ -590,13 +591,20 @@ async def consume_agent_stream(
             result.cancel()
         raise
     finally:
-        unregister()
-        if nested is not None and nested._ctx is ctx:
-            if not failed and not ctx.is_finished and _get(result, "interruptions"):
-                nested._pause()
+        paused = (
+            not failed
+            and not ctx.is_finished
+            and not ctx.is_disconnected
+            and bool(_get(result, "interruptions"))
+        )
+        if unregister is not None:
+            if paused and nested is not None:
+                nested._pause(unregister)
             else:
-                nested.close()
-        if failed or ctx.is_finished or not _get(result, "interruptions"):
+                unregister()
+                if nested is not None:
+                    nested.close()
+        if not paused:
             await ctx.store.delete(_ACTIVE_TOOLS)
             if failed and not ctx.is_finished:
                 for call_id in opened_tools:
@@ -727,11 +735,27 @@ def unwrap_subagent_output(output: Any) -> Any:
 _Part = TypeVar("_Part", bound=MessagePart)
 
 
+@dataclass(frozen=True)
+class _Origin:
+    """Distinguish a parent invocation from deeper calls reusing its local ID."""
+
+    call_id: str
+    name: str
+    item_id: str | None
+    arguments: str
+
+    @classmethod
+    def from_call(cls, call_id: str, raw: Any) -> _Origin:
+        return cls(
+            call_id, _get(raw, "name"), _get(raw, "id"), _get(raw, "arguments", "")
+        )
+
+
 @dataclass
 class _ChildRun:
     """Accumulated UI message of one sub-agent invocation (one parent call)."""
 
-    call_id: str
+    origin: _Origin
     agent_name: str
     include_reasoning: bool
     detect: ToolErrorDetector
@@ -753,8 +777,8 @@ class _ChildRun:
     error: BaseException | None = None
 
     def __post_init__(self) -> None:
-        self.wire_id = self.call_id
-        self.message = UIMessage(id=f"child_{self.call_id}", role="assistant")
+        self.wire_id = self.origin.call_id
+        self.message = UIMessage(id=f"child_{self.wire_id}", role="assistant")
 
     def bind_card(self, wire_id: str) -> None:
         self.wire_id = wire_id
@@ -1034,8 +1058,9 @@ class NestedAgentTranscripts:
       showing an incomplete "successful" card.  Errors from runs whose parent
       tool part never appeared (e.g. a deeper agent wired to the same
       callback) are only logged.
-    * **End of run** — when ``consume_agent_stream`` ends for any reason it
-      calls :meth:`close`: pending timers are cancelled, cards still running
+    * **End of run** — an approval interruption pauses publication until
+      resume or explicit close. Otherwise ``consume_agent_stream`` calls
+      :meth:`close`: pending timers are cancelled, cards still running
       are failed (unless the context is already finished), state is cleared
       and late callbacks are ignored until the next ``consume_agent_stream``
       reuses the instance.
@@ -1067,9 +1092,10 @@ class NestedAgentTranscripts:
         self._detect = detect_tool_error or _default_tool_error
         # Child runs of the current consume_agent_stream, keyed by parent
         # call id; removed when finalized.
-        self._runs: dict[str, _ChildRun] = {}
+        self._runs: dict[_Origin, _ChildRun] = {}
         # Parent tool parts begun and not yet resolved in the current run.
-        self._open_calls: set[str] = set()
+        self._open_calls: dict[str, _Origin] = {}
+        self._unregister_pause: Callable[[], None] | None = None
         self._closed = False
         self._unrouted: set[str] = set()
 
@@ -1080,7 +1106,8 @@ class NestedAgentTranscripts:
         if self._closed or self._ctx.is_finished:
             return
         agent_name = getattr(payload.get("agent"), "name", None) or "agent"
-        call_id = _get(payload.get("tool_call"), "call_id")
+        call = payload.get("tool_call")
+        call_id = _get(call, "call_id")
         if not call_id or call_id == _FAKE_CALL_ID:
             if agent_name not in self._unrouted:
                 self._unrouted.add(agent_name)
@@ -1090,14 +1117,19 @@ class NestedAgentTranscripts:
                     agent_name,
                 )
             return
-        run = self._runs.get(call_id)
+        # A deeper agent can reuse a sibling's call ID. The SDK supplies the
+        # originating function call with every callback, including on resume.
+        origin = _Origin.from_call(call_id, call)
+        if call_id in self._open_calls and self._open_calls[call_id] != origin:
+            return
+        run = self._runs.get(origin)
         if run is None:
-            run = self._runs[call_id] = _ChildRun(
-                call_id, agent_name, self._include_reasoning, self._detect
+            run = self._runs[origin] = _ChildRun(
+                origin, agent_name, self._include_reasoning, self._detect
             )
             run.handoffs = _handoff_names(payload.get("agent"))
-            if self._ctx.has_open_tool_call(self._ctx.current_tool_call_id(call_id)):
-                self._parent_started(call_id)
+            if call_id in self._open_calls:
+                run.bind_card(self._ctx.current_tool_call_id(call_id))
         if run.error is not None:
             return
         try:
@@ -1114,7 +1146,7 @@ class NestedAgentTranscripts:
         return (
             not self._closed
             and run.error is None
-            and run.call_id in self._open_calls
+            and self._open_calls.get(run.origin.call_id) == run.origin
             and not self._ctx.is_finished
         )
 
@@ -1152,7 +1184,7 @@ class NestedAgentTranscripts:
     def _fail(self, run: _ChildRun, error: str) -> None:
         """Resolve *run*'s parent card as failed, keeping its transcript."""
         run.cancel_timer()
-        self._open_calls.discard(run.call_id)
+        self._open_calls.pop(run.origin.call_id, None)
         ctx = self._ctx
         run.finish_parts()
         transcript = None
@@ -1174,13 +1206,15 @@ class NestedAgentTranscripts:
         """Start accepting callbacks for a new ``consume_agent_stream``."""
         if ctx is not self._ctx:
             raise ValueError("NestedAgentTranscripts must use the same StreamContext")
+        self._end_pause()
         self._closed = False
 
-    def _parent_started(self, call_id: str) -> None:
+    def _parent_started(self, call_id: str, raw: Any) -> None:
         if call_id == _FAKE_CALL_ID:
             return
-        self._open_calls.add(call_id)
-        run = self._runs.get(call_id)
+        origin = _Origin.from_call(call_id, raw)
+        self._open_calls[call_id] = origin
+        run = self._runs.get(origin)
         if run is not None:
             run.bind_card(self._ctx.current_tool_call_id(call_id))
             self._touch(run, flush=True)
@@ -1190,16 +1224,17 @@ class NestedAgentTranscripts:
         call_id = _call_id(item.raw_item)
         if call_id is None or call_id not in self._open_calls:
             return False
-        run = self._runs.get(call_id)
+        origin = self._open_calls[call_id]
+        run = self._runs.get(origin)
         if run is None:
-            self._open_calls.discard(call_id)
+            self._open_calls.pop(call_id, None)
             return False
         if run.error is not None:
             raise run.error
         result = _output_result(item, detect)
         if isinstance(result, _ToolFailure):
             self._fail(run, result.error)
-            del self._runs[call_id]
+            del self._runs[origin]
             return True
         run.cancel_timer()
         run.finish_parts()
@@ -1210,34 +1245,41 @@ class NestedAgentTranscripts:
             _get(item.raw_item, "output", result.output)
         )
         self._ctx.publish_tool_snapshot(run.wire_id, final, final=True)
-        self._open_calls.discard(call_id)
-        del self._runs[call_id]
+        self._open_calls.pop(call_id, None)
+        del self._runs[origin]
         return True
 
-    def _pause(self) -> None:
+    def _pause(self, unregister: Callable[[], None]) -> None:
         """Retain live child parts across an SDK approval interruption."""
+        self._unregister_pause = unregister
         for run in self._runs.values():
             self._publish(run)
         self._closed = True
+
+    def _end_pause(self) -> None:
+        if self._unregister_pause is not None:
+            self._unregister_pause()
+            self._unregister_pause = None
 
     def close(self) -> None:
         """
         End the current run: cancel timers, fail cards still running and
         ignore late callbacks.
 
-        Called by ``consume_agent_stream`` when it ends for any reason.  The
-        instance can then be reused by a later ``consume_agent_stream``.
+        Called automatically when the run ends or its stream closes. Call
+        explicitly to abandon an approval while keeping the stream open.
         """
+        self._end_pause()
         self._closed = True
         writable = not self._ctx.is_finished
         for run in self._runs.values():
             run.cancel_timer()
-            if run.call_id in self._open_calls and writable:
+            if self._open_calls.get(run.origin.call_id) == run.origin and writable:
                 self._fail(run, _RENDER_ERROR if run.error else _CANCELLED_ERROR)
             elif run.error is not None:
                 logger.warning(
                     "Discarding nested transcript error for unmatched call %r: %r",
-                    run.call_id,
+                    run.origin.call_id,
                     run.error,
                 )
         # A run can stop at an approval gate before the first child callback.
@@ -1253,7 +1295,10 @@ class NestedAgentTranscripts:
     def _raise_pending(self) -> None:
         """Re-raise a stored error of a card the parent opened but never closed."""
         for run in self._runs.values():
-            if run.error is not None and run.call_id in self._open_calls:
+            if (
+                run.error is not None
+                and self._open_calls.get(run.origin.call_id) == run.origin
+            ):
                 raise run.error
 
 

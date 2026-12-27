@@ -488,6 +488,9 @@ part: `id` is `"subagent_<call_id>"`, and `data` is the envelope plus
 
 - Calls are keyed by the originating `tool_call.call_id`, so parallel calls of
   the same agent stay separate, even when their child item ids collide.
+  The adapter also checks the tool name, item ID and arguments to distinguish
+  deeper calls that reuse a parent ID. Use unique call IDs across runs: SDK
+  0.19.1 can reuse a pending approval for an identical call signature.
 - Pass `include_reasoning=False` to `NestedAgentTranscripts` to omit the child's
   reasoning from both the UI and the collected transcript.
 - Nothing goes into the parent's text/reasoning parts, and the stream still
@@ -506,8 +509,8 @@ part: `id` is `"subagent_<call_id>"`, and `data` is the envelope plus
   failed and late callbacks are ignored. An SDK approval interruption pauses
   the transcript instead, including approvals inside a child. Resume with the
   same `StreamContext` and `NestedAgentTranscripts` before finishing the stream.
-  If you abandon the paused run, call `transcripts.close()` to fail pending
-  child transcripts.
+  Aborting or closing the stream preserves the partial transcript. To abandon
+  the paused run while keeping the stream open, call `transcripts.close()`.
 - Nested events that cannot be attributed to one call are dropped with a logged
   warning. This covers events with no originating tool call, and calls whose id
   is the SDK's shared `__fake_id__` placeholder.
