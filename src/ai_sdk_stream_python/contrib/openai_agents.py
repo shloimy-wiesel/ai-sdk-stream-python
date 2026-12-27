@@ -128,6 +128,8 @@ def _tool_input(raw: Any) -> dict[str, Any]:
     if args is None:
         args = _dump(_get(raw, "action"))
     if args is None:
+        args = _dump(_get(raw, "operation"))
+    if args is None:
         # Hosted tools report their input directly on the completed item,
         # including when the provider failed to produce any results.
         return {
@@ -222,6 +224,12 @@ def _hosted_result(raw: Any) -> _ToolResult | None:
 
 def _output_result(item: Any, detect: ToolErrorDetector) -> _ToolResult:
     """Result of a ``tool_output`` item, classified by *detect*."""
+    raw = item.raw_item
+    status = _get(raw, "status")
+    if status in ("failed", "cancelled", "incomplete"):
+        return _ToolFailure(str(_get(raw, "output") or f"Tool {status}"))
+    if _get(raw, "type") == "tool_search_output":
+        return _ToolSuccess(to_jsonable_python(_get(raw, "tools", [])))
     error = detect(item)
     if error is not None:
         return _ToolFailure(error)
@@ -297,6 +305,39 @@ _ACTIVE_TOOLS = "_ai_sdk_openai_agents_active_tools"
 
 
 @dataclass
+class _ToolSearch:
+    """Map SDK tool discovery items to the ordinary call/output lifecycle."""
+
+    pending: set[str] = field(default_factory=set)
+
+    def normalize(self, event: Any) -> tuple[str, Any]:
+        name, item = event.name, event.item
+        if name == "tool_search_called":
+            raw = _dump(item.raw_item)
+            call_id = _call_id(raw) or _make_id()
+            self.pending.add(call_id)
+            return "tool_called", _SearchItem({**raw, "call_id": call_id})
+        if name == "tool_search_output_created":
+            raw = _dump(item.raw_item)
+            call_id = _get(raw, "call_id")
+            # Server-side search can omit call_id on both items. Their item
+            # IDs differ; only one outstanding search can be paired safely.
+            if not call_id and len(self.pending) == 1:
+                call_id = next(iter(self.pending))
+            if call_id in self.pending:
+                self.pending.remove(call_id)
+                return "tool_output", _SearchItem({**raw, "call_id": call_id})
+            logger.warning("Ignoring unmatched tool search result %r", call_id)
+        return name, item
+
+
+@dataclass
+class _SearchItem:
+    raw_item: dict[str, Any]
+    tool_name: str = "tool_search"
+
+
+@dataclass
 class _AgentTools:
     """Request-local tool state shared by the consumer and flat callbacks."""
 
@@ -305,6 +346,8 @@ class _AgentTools:
     callback_error: Exception | None = None
     unregister_pause: Callable[[], None] | None = None
     closed: bool = False
+    search: _ToolSearch = field(default_factory=_ToolSearch)
+    flat_searches: dict[str, _ToolSearch] = field(default_factory=dict)
 
     def end_pause(self) -> None:
         if self.unregister_pause is not None:
@@ -333,6 +376,8 @@ class _AgentTools:
                 ctx.fail_tool_call_nowait(call_id, "Tool run did not complete")
         self.pending.clear()
         self.flat_ids.clear()
+        self.search.pending.clear()
+        self.flat_searches.clear()
         self.callback_error = None
 
 
@@ -598,7 +643,7 @@ async def consume_agent_stream(
                 await ctx.new_step()
 
             elif event.type == "run_item_stream_event":
-                name, item = event.name, event.item
+                name, item = tools.search.normalize(event)
                 if name == "tool_called":
                     provider_id = _call_id(item.raw_item) or ""
                     if not ctx.has_open_tool_call(
@@ -743,8 +788,9 @@ def agent_tool_stream_handler(
         if tools.closed or tools.unregister_pause is not None:
             return
         agent_name = getattr(payload.get("agent"), "name", None) or "agent"
-        name, item = event.name, event.item
         parent = _get(payload.get("tool_call"), "call_id") or ""
+        search = tools.flat_searches.setdefault(parent, _ToolSearch())
+        name, item = search.normalize(event)
 
         if nested_tool_calls and name in ("tool_called", "tool_output"):
             key = parent, _call_id(item.raw_item) or ""
@@ -866,6 +912,7 @@ class _ChildRun:
     # Reasoning item id → key of the summary/content part last streamed into it.
     reasoning_keys: dict[str, tuple[Any, ...]] = field(default_factory=dict)
     tools: dict[str, ToolUIPart] = field(default_factory=dict)
+    search: _ToolSearch = field(default_factory=_ToolSearch)
     handoffs: set[str] = field(default_factory=set)
     new_step: bool = True
     dirty: bool = False
@@ -1013,7 +1060,7 @@ class _ChildRun:
             return False
         if event.type != "run_item_stream_event":
             return False
-        name, item = event.name, event.item
+        name, item = self.search.normalize(event)
         raw = getattr(item, "raw_item", None)
         if name == "message_output_created":
             self._done_message(raw)

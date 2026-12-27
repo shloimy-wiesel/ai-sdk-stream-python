@@ -7,6 +7,7 @@ Scripted event sequences built from real ``openai-agents`` types — no network.
 from __future__ import annotations
 
 import asyncio
+import gc
 import json
 import os
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -22,9 +23,11 @@ pytest.importorskip("agents")
 from agents import (
     Agent,
     AgentToolStreamEvent,
+    ApplyPatchTool,
     MaxTurnsExceeded,
     RunConfig,
     Runner,
+    ToolSearchTool,
     function_tool,
 )
 from agents.items import (
@@ -44,6 +47,7 @@ from agents.stream_events import (
 from agents.usage import Usage
 from openai.types.responses import (
     Response,
+    ResponseApplyPatchToolCall,
     ResponseCodeInterpreterToolCall,
     ResponseCompletedEvent,
     ResponseCreatedEvent,
@@ -56,6 +60,8 @@ from openai.types.responses import (
     ResponseReasoningItem,
     ResponseReasoningSummaryTextDeltaEvent,
     ResponseTextDeltaEvent,
+    ResponseToolSearchCall,
+    ResponseToolSearchOutputItem,
 )
 from openai.types.responses.response_function_web_search import ActionSearch
 from openai.types.responses.response_reasoning_item import Summary
@@ -725,6 +731,46 @@ async def test_close_before_reading_any_frames():
     run = FakeRun([], hang=True)
     await asyncio.wait_for(consume_agent_stream(run, ctx), 1)  # type: ignore[arg-type]
     assert run.cancelled and ctx.is_disconnected
+
+
+@pytest.mark.parametrize("fail_at", ["http.response.start", "http.response.body"])
+async def test_asgi_send_failure_cancels_idle_agent(fail_at: str):
+    from starlette.requests import ClientDisconnect
+
+    ctx = StreamContext()
+    run = FakeRun([text("first")], hang=True)
+    task = await ctx.run(lambda ctx: consume_agent_stream(run, ctx))  # type: ignore[arg-type]
+    await run.yielded.wait()
+    response = ctx.response()
+
+    async def send(message: dict) -> None:
+        if message["type"] == fail_at:
+            raise OSError("client disconnected")
+
+    async def receive() -> dict:
+        return {"type": "http.disconnect"}
+
+    with pytest.raises(ClientDisconnect):
+        await response({"type": "http", "asgi": {"spec_version": "2.4"}}, receive, send)
+    assert ctx.is_disconnected and run.cancelled
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, 1)
+
+
+async def test_discarded_unread_stream_stops_the_provider():
+    from starlette.responses import StreamingResponse
+
+    ctx = StreamContext()
+    run = FakeRun([text("first")], hang=True)
+    task = await ctx.run(lambda ctx: consume_agent_stream(run, ctx))  # type: ignore[arg-type]
+    await run.yielded.wait()
+    response = StreamingResponse(ctx.stream())
+    del response
+    gc.collect()
+    await asyncio.sleep(0)
+    assert ctx.is_disconnected and run.cancelled
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, 1)
 
 
 async def test_stream_exception_marks_active_parent_and_child_tools_failed():
@@ -2237,6 +2283,71 @@ async def test_deeper_agent_cannot_write_into_a_parallel_sibling(identical: bool
     assert "A-only" not in json.dumps(outputs)
     assert ctx.record is not None
     assert child_texts(ctx.record.tool_calls[1].output) == ["B-final"]
+
+
+@pytest.mark.parametrize("search_id", ["search", None])
+async def test_nested_tool_search_and_failed_editor(search_id: str | None):
+    class Editor:
+        async def delete_file(self, operation: Any) -> None:
+            raise ValueError("editor refused")
+
+    def child_turn(items: Any):
+        if "apply_patch_call_output" in str(items):
+            return ["finished"], [_out_message("finished")]
+        return [], [
+            ResponseToolSearchCall(
+                type="tool_search_call",
+                id="query",
+                call_id=search_id,
+                arguments={"query": "edit"},
+                execution="server",
+                status="completed",
+            ),
+            ResponseToolSearchOutputItem(
+                type="tool_search_output",
+                id="results",
+                call_id=search_id,
+                tools=[{"type": "apply_patch"}],
+                execution="server",
+                status="completed",
+            ),
+            ResponseApplyPatchToolCall(
+                id="op",
+                call_id="edit",
+                type="apply_patch_call",
+                status="completed",
+                operation={"type": "delete_file", "path": "example.txt"},
+            ),
+        ]
+
+    ctx = StreamContext()
+    nested = NestedAgentTranscripts(ctx)
+    child = Agent(
+        name="Child",
+        model=ScriptedModel(child_turn),
+        tools=[ToolSearchTool(), ApplyPatchTool(editor=Editor())],
+    )
+    parent = Agent(
+        name="Main",
+        model=ScriptedModel(
+            lambda items: (
+                (["done"], [_out_message("done")])
+                if "function_call_output" in str(items)
+                else ([], [fn_call("p", "research", {"input": "edit"})])
+            )
+        ),
+        tools=[child.as_tool("research", "Research", on_stream=nested.on_stream)],
+    )
+    run = Runner.run_streamed(parent, "go", run_config=RunConfig(tracing_disabled=True))
+    await ctx.run(lambda ctx: consume_agent_stream(run, ctx, nested=nested))
+    events = await collect(ctx)
+    parts = tool_outputs(events, "p")[-1]["output"]["message"]["parts"]
+    search, patch = [p for p in parts if p["type"] == "dynamic-tool"]
+    assert search["input"] == {"query": "edit"}
+    assert search["output"][0]["type"] == "apply_patch"
+    assert patch["input"] == {"type": "delete_file", "path": "example.txt"}
+    assert patch["state"] == "output-error"
+    assert "editor refused" in patch["errorText"]
 
 
 async def test_real_runner_parallel_subagents_end_to_end():

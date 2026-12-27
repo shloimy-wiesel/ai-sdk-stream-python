@@ -53,6 +53,7 @@ import asyncio
 import copy
 import inspect
 import logging
+import weakref
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -60,6 +61,8 @@ from typing import Any, ClassVar, Generic, TypeVar
 
 from pydantic import BaseModel
 from pydantic_core import to_jsonable_python
+from starlette.responses import StreamingResponse
+from starlette.types import Send
 
 from ._ids import _make_id
 from .collect import (
@@ -119,8 +122,20 @@ class _EventStream(AsyncGenerator[str, None]):
     ) -> None:
         self._events = events
         self._disconnect = disconnect
+        # A plain StreamingResponse can discard the iterator before its first
+        # read if sending headers fails. Notify the owning loop on collection.
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            self._abandoned = None
+        else:
+            self._abandoned = weakref.finalize(
+                self, _notify_disconnect, loop, disconnect
+            )
 
     async def asend(self, value: None) -> str:
+        if self._abandoned is not None:
+            self._abandoned.detach()
         return await self._events.asend(value)
 
     async def athrow(self, *args: Any) -> str:
@@ -128,8 +143,33 @@ class _EventStream(AsyncGenerator[str, None]):
 
     async def aclose(self) -> None:
         # An unstarted async generator skips its finally block on aclose().
+        if self._abandoned is not None:
+            self._abandoned.detach()
         self._disconnect()
         await self._events.aclose()
+
+
+def _notify_disconnect(
+    loop: asyncio.AbstractEventLoop, disconnect: Callable[[], None]
+) -> None:
+    if not loop.is_closed():
+        loop.call_soon_threadsafe(disconnect)
+
+
+class _StreamResponse(StreamingResponse):
+    """Own iterator cleanup even if ASGI cannot send the response headers."""
+
+    def __init__(
+        self, stream: AsyncGenerator[str, None], headers: dict[str, str]
+    ) -> None:
+        super().__init__(stream, media_type="text/event-stream", headers=headers)
+        self._stream = stream
+
+    async def stream_response(self, send: Send) -> None:
+        try:
+            await super().stream_response(send)
+        finally:
+            await self._stream.aclose()
 
 
 class StreamContext(Generic[_InfoT]):
@@ -973,6 +1013,10 @@ class StreamContext(Generic[_InfoT]):
         return task
 
     # ── SSE async generator ───────────────────────────────────────────────────
+
+    def response(self) -> StreamingResponse:
+        """Return a FastAPI/Starlette SSE response that closes on ASGI send failure."""
+        return _StreamResponse(self.stream(), self.response_headers)
 
     def stream(self) -> AsyncGenerator[str, None]:
         """

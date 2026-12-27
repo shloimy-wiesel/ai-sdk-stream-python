@@ -381,9 +381,7 @@ async def chat(request: ChatRequest) -> StreamingResponse:
         await consume_agent_stream(result, ctx)
 
     await ctx.run(work)  # owns start / finish / error
-    return StreamingResponse(
-        ctx.stream(), media_type="text/event-stream", headers=ctx.response_headers
-    )
+    return ctx.response()
 ```
 
 | Agents SDK event | Written as |
@@ -392,6 +390,7 @@ async def chat(request: ChatRequest) -> StreamingResponse:
 | `response.reasoning_text.delta` / `response.reasoning_summary_text.delta` / Chat Completions `reasoning_content` | `write_reasoning` |
 | `response.output_item.done` or `response.completed` (a `function_call`) | `begin_tool_call` — the card opens here, while the tool runs |
 | `tool_called` / `tool_output` | `begin_tool_call` (calls not opened above) / `complete_tool_call` or `fail_tool_call` |
+| `tool_search_called` / `tool_search_output_created` | tool card with the search arguments and discovered tools |
 | `handoff_requested` / `handoff_occured` | one reasoning note per handoff (`handoff_notes=False` to disable) |
 | `agent_updated_stream_event` | `new_step()` |
 | `mcp_list_tools`, `mcp_approval_*` | ignored unless `on_mcp_event=` is passed |
@@ -420,6 +419,10 @@ Notes:
 - **Live sub-agent transcripts.** See below.
 - **Cancellation.** Closing or cancelling `ctx.stream()` early, cancelling the
   producer, or calling `ctx.abort()` stops an active agent run with `result.cancel()`.
+  Use `ctx.response()` with FastAPI or Starlette to guarantee cleanup if the
+  ASGI server fails to send headers before reading the first event. A plain
+  `StreamingResponse(ctx.stream(), ...)` can leave cleanup to garbage collection
+  in that case.
 - Exceptions from the run (`MaxTurnsExceeded`, guardrail tripwires) propagate, so
   `ctx.run()` turns them into an `error` event.
 
