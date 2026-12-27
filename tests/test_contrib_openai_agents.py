@@ -849,19 +849,13 @@ async def test_nested_tool_calls_as_tool_parts():
 
     await ctx.run(work)
     events = await collect(ctx)
-    assert [e["toolCallId"] for e in events if e["type"] == "tool-input-start"] == [
-        "call_a",
-        "in_1",
-        "in_2",
+    parent_id, search_id, fetch_id = [
+        e["toolCallId"] for e in events if e["type"] == "tool-input-start"
     ]
-    assert ("in_1", "hits") in [
-        (e["toolCallId"], e["output"])
-        for e in events
-        if e["type"] == "tool-output-available"
-    ]
-    assert [e["toolCallId"] for e in events if e["type"] == "tool-output-error"] == [
-        "in_2"
-    ]
+    assert parent_id == "call_a"
+    assert len({parent_id, search_id, fetch_id}) == 3
+    assert tool_outputs(events, search_id)[0]["output"] == "hits"
+    assert tool_outputs(events, fetch_id)[0]["type"] == "tool-output-error"
     assert "reasoning-delta" not in types(events)
 
 
@@ -891,7 +885,8 @@ async def test_legacy_flat_tool_parts_are_scoped_by_parent():
     assert tool_outputs(events, b.tool_call_id)[0]["output"] == "B"
 
 
-async def test_run_failure_closes_flat_child_tools():
+@pytest.mark.parametrize("stop", ["error", "cancel", "disconnect"])
+async def test_run_failure_closes_flat_child_tools(stop: str):
     ctx = StreamContext(collect=True)
     handler = agent_tool_stream_handler(ctx, nested_tool_calls=True)
     child = nested_via(handler, RESEARCHER, fn_call("parent", "research"))
@@ -900,16 +895,50 @@ async def test_run_failure_closes_flat_child_tools():
             tool_called("parent", "research", {}),
             child(tool_called("inner", "fetch", {})),
         ],
-        raise_exc=RuntimeError("stopped"),
+        raise_exc=RuntimeError("stopped") if stop == "error" else None,
+        hang=stop != "error",
     )
-    await ctx.run(lambda ctx: consume_agent_stream(run, ctx))  # type: ignore[arg-type]
+    if stop == "error":
+        with pytest.raises(RuntimeError, match="stopped"):
+            await consume_agent_stream(run, ctx)  # type: ignore[arg-type]
+        await ctx.finish()
+    else:
+        task = await ctx.run(lambda ctx: consume_agent_stream(run, ctx))  # type: ignore[arg-type]
+        await run.yielded.wait()
+        if stop == "cancel":
+            task.cancel()
+        else:
+            stream = ctx.stream()
+            await anext(stream)
+            await stream.aclose()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 1)
     events = await collect(ctx)
-    assert {e["toolCallId"] for e in events if e["type"] == "tool-output-error"} == {
-        "parent",
-        "inner",
-    }
+    assert types(events).count("tool-output-error") == 2
     assert ctx.record is not None
     assert all(t.state == "output-error" for t in ctx.record.tool_calls)
+
+
+async def test_child_first_flat_tool_cannot_claim_parent_id():
+    ctx = StreamContext(collect=True)
+    child = nested_via(
+        agent_tool_stream_handler(ctx, nested_tool_calls=True),
+        RESEARCHER,
+        fn_call("same", "research"),
+    )
+    run = FakeRun(
+        [
+            child(tool_called("same", "fetch", {})),
+            tool_called("same", "research", {}),
+            child(tool_output("same", "inner")),
+            tool_output("same", "outer"),
+        ]
+    )
+    await consume_agent_stream(run, ctx)  # type: ignore[arg-type]
+    assert ctx.record is not None
+    inner, outer = ctx.record.tool_calls
+    assert inner.tool_call_id != outer.tool_call_id == "same"
+    assert (inner.output, outer.output) == ("inner", "outer")
 
 
 async def test_nested_handler_noop_after_finish():

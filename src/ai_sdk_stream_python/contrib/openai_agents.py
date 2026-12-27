@@ -283,6 +283,18 @@ def _raw_delta(data: Any) -> _Delta | None:
     )
 
 
+_ACTIVE_TOOLS = "_ai_sdk_openai_agents_active_tools"
+
+
+async def _active_tools(ctx: StreamContext[Any]) -> set[str]:
+    """Share outstanding wire IDs across the consumer, flat callbacks and resumes."""
+    calls = await ctx.store.get(_ACTIVE_TOOLS, None)
+    if calls is None:
+        calls = set()
+        await ctx.store.set(_ACTIVE_TOOLS, calls)
+    return calls
+
+
 async def _begin_tool(
     ctx: StreamContext[Any], item: Any, call_id: str | None = None
 ) -> str:
@@ -424,7 +436,7 @@ async def consume_agent_stream(
     detect = detect_tool_error or _default_tool_error
     streamed_reasoning: set[str] = set()
     reasoning_key: tuple[Any, ...] | None = None
-    opened_tools: set[str] = set()
+    opened_tools = await _active_tools(ctx)
     resolved: set[str] = set()
     handoff_requests: dict[str, str] = {}
     handoffs = _handoff_names(_get(result, "current_agent"))
@@ -584,10 +596,12 @@ async def consume_agent_stream(
                 nested._pause()
             else:
                 nested.close()
-        if failed and not ctx.is_finished:
-            for call_id in opened_tools:
-                if ctx.has_open_tool_call(call_id):
-                    await ctx.fail_tool_call(call_id, "Tool run did not complete")
+        if failed or ctx.is_finished or not _get(result, "interruptions"):
+            await ctx.store.delete(_ACTIVE_TOOLS)
+            if failed and not ctx.is_finished:
+                for call_id in opened_tools:
+                    if ctx.has_open_tool_call(call_id):
+                        await ctx.fail_tool_call(call_id, "Tool run did not complete")
 
     await _write_usage(ctx, result)
 
@@ -627,8 +641,8 @@ def agent_tool_stream_handler(
         *nested_tool_calls* is ``True``.
     """
     detect = detect_tool_error or _default_tool_error
-    # Keep provider IDs when unique for compatibility. Separate parallel
-    # invocations that use the same local ID, even after the first resolves.
+    # Child-local IDs are scoped by the parent. Use independent wire IDs so
+    # even a callback arriving before its parent cannot claim the parent ID.
     scoped_ids: dict[tuple[str, str], str] = {}
 
     async def on_stream(payload: AgentToolStreamEvent) -> None:
@@ -644,10 +658,10 @@ def agent_tool_stream_handler(
         if name == "tool_called":
             if nested_tool_calls:
                 local_id = _call_id(item.raw_item) or _make_id()
-                wire_id = local_id
-                if ctx.has_open_tool_call(ctx.current_tool_call_id(local_id)):
-                    wire_id = _make_id()
-                scoped_ids[parent, local_id] = await _begin_tool(ctx, item, wire_id)
+                wire_id = await _begin_tool(ctx, item, _make_id())
+                if ctx.has_open_tool_call(wire_id):
+                    scoped_ids[parent, local_id] = wire_id
+                    (await _active_tools(ctx)).add(wire_id)
             else:
                 await _write_note(ctx, f"[{agent_name}] Calling {_tool_name(item)}")
         elif name == "tool_output":
@@ -655,6 +669,7 @@ def agent_tool_stream_handler(
                 call_id = scoped_ids.pop((parent, _call_id(item.raw_item) or ""), None)
                 if call_id and ctx.has_open_tool_call(call_id):
                     await _resolve_tool(ctx, call_id, _output_result(item, detect))
+                    (await _active_tools(ctx)).discard(call_id)
         elif name == "message_output_created":
             text = _message_text(item.raw_item)
             if text:

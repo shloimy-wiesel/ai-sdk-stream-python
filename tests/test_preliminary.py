@@ -5,7 +5,7 @@ from __future__ import annotations
 from threading import Lock
 
 import pytest
-from pydantic import BaseModel, PrivateAttr
+from pydantic import BaseModel, PrivateAttr, ValidationError
 from stream_helpers import collect
 
 from ai_sdk_stream_python import StreamContext
@@ -203,6 +203,22 @@ async def test_invalid_collection_does_not_open_or_reserve_a_card():
     await ctx.finish()
     events = await collect(ctx)
     assert [e["type"] for e in events if "toolCallId" in e] == ["tool-input-start"]
+
+
+async def test_invalid_or_duplicate_tool_does_not_split_text_or_open_a_card():
+    ctx = StreamContext(collect=True)
+    await ctx.begin_tool_call("fetch", {}, tool_call_id="c")
+    await ctx.write_text("before")
+    with pytest.raises(RuntimeError, match="already open"):
+        await ctx.start_tool_input("fetch", tool_call_id="c")
+    with pytest.raises(ValidationError):
+        await ctx.begin_tool_call("fetch", "invalid", tool_call_id="bad")  # type: ignore[arg-type]
+    await ctx.write_text("after")
+    await ctx.finish()
+    events = await collect(ctx)
+    assert sum(e["type"] == "text-start" for e in events) == 1
+    assert sum(e["type"] == "tool-input-start" for e in events) == 1
+    assert ctx.record is not None and len(ctx.record.tool_calls) == 1
 
 
 async def test_serializable_result_with_a_private_lock():

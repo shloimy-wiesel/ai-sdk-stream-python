@@ -243,22 +243,18 @@ class StreamContext(Generic[_InfoT]):
         """Resolve the latest UI card for a provider ID, including on resume."""
         return self._tool_ids.get(provider_id, provider_id)
 
-    def _allocate_tool_id(self, provider_id: str | None) -> str:
+    def _next_tool_id(self, provider_id: str | None) -> str:
         # AI SDK updates cards in place by wire ID for the entire message.
         # Preserve provider IDs on first use and disambiguate later calls.
         if provider_id and self.has_open_tool_call(
             self.current_tool_call_id(provider_id)
         ):
             raise RuntimeError(f"Tool call {provider_id!r} is already open")
-        wire_id = (
+        return (
             provider_id
             if provider_id and provider_id not in self._tool_ids
             else _make_id()
         )
-        self._tool_ids[wire_id] = wire_id
-        if provider_id:
-            self._tool_ids[provider_id] = wire_id
-        return wire_id
 
     def _require_open_tool_call(self, tool_call_id: str) -> None:
         if self._finished:
@@ -480,11 +476,13 @@ class StreamContext(Generic[_InfoT]):
         matching record exists.  Passing ``collect=True`` when the context
         was created with ``collect=False`` raises ``RuntimeError``.
         """
-        handle = await self.start_tool_input(
-            tool_name, tool_call_id=tool_call_id, collect=collect
+        tcid = self._next_tool_id(tool_call_id)
+        available = ToolInputAvailableEvent(
+            toolCallId=tcid, toolName=tool_name, input=tool_input
         )
-        await self.finish_tool_input(handle.toolCallId, tool_name, tool_input)
-        return handle
+        return await self._open_tool_input(
+            tcid, tool_name, tool_call_id, collect, available
+        )
 
     async def start_tool_input(
         self,
@@ -504,20 +502,38 @@ class StreamContext(Generic[_InfoT]):
         recording it in ``ctx.record``.  Passing ``collect=True`` when the
         context was created with ``collect=False`` raises ``RuntimeError``.
         """
+        return await self._open_tool_input(
+            self._next_tool_id(tool_call_id), tool_name, tool_call_id, collect
+        )
+
+    async def _open_tool_input(
+        self,
+        tcid: str,
+        tool_name: str,
+        provider_id: str | None,
+        collect: bool | None,
+        available: ToolInputAvailableEvent | None = None,
+    ) -> ToolCallHandle:
+        # Validate before closing text or reserving the provider's ID.
+        started = ToolInputStartEvent(toolCallId=tcid, toolName=tool_name)
         should_collect = self._should_collect(collect)
         await self._ensure_step_open()
         await self._ensure_text_closed()
         if not self._tool_calls_in_reasoning:
             await self._ensure_reasoning_closed()
-        tcid = self._allocate_tool_id(tool_call_id)
-        self._queue.put_nowait(ToolInputStartEvent(toolCallId=tcid, toolName=tool_name))
+        self._tool_ids[tcid] = tcid
+        if provider_id:
+            self._tool_ids[provider_id] = tcid
+        self._queue.put_nowait(started)
+        if available is not None:
+            self._queue.put_nowait(available)
         record = None
         if should_collect and self._record is not None:
             record = ToolCallRecord(
                 tool_call_id=tcid,
                 tool_name=tool_name,
-                input={},
-                state="input-streaming",
+                input=available.input if available is not None else {},
+                state="input-available" if available is not None else "input-streaming",
             )
             self._record.tool_calls.append(record)
         self._open_tool_calls[tcid] = record

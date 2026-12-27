@@ -416,6 +416,7 @@ Notes:
   the answer text. It writes whole-item reasoning notes (`[Researcher] Calling search`)
   so individual tokens from parallel runs stay together. Pass
   `nested_tool_calls=True` to render inner tool calls as their own tool parts instead.
+  These flat child cards get generated IDs so they cannot claim parent or sibling IDs.
 - **Live sub-agent transcripts.** See below.
 - **Cancellation.** Closing or cancelling `ctx.stream()` early, cancelling the
   producer, or calling `ctx.abort()` stops an active agent run with `result.cancel()`.
