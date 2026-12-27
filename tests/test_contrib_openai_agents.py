@@ -1,0 +1,1860 @@
+"""
+Tests for contrib.openai_agents.
+
+Scripted event sequences built from real ``openai-agents`` types — no network.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+from collections.abc import AsyncIterator
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+pytest.importorskip("agents")
+
+from agents import Agent, MaxTurnsExceeded, RunConfig, Runner
+from agents.items import (
+    HandoffCallItem,
+    HandoffOutputItem,
+    MessageOutputItem,
+    ReasoningItem,
+    ToolCallItem,
+    ToolCallOutputItem,
+)
+from agents.models.interface import Model
+from agents.stream_events import (
+    AgentUpdatedStreamEvent,
+    RawResponsesStreamEvent,
+    RunItemStreamEvent,
+)
+from agents.usage import Usage
+from openai.types.responses import (
+    Response,
+    ResponseCompletedEvent,
+    ResponseCreatedEvent,
+    ResponseFunctionToolCall,
+    ResponseFunctionWebSearch,
+    ResponseOutputItemDoneEvent,
+    ResponseOutputMessage,
+    ResponseOutputText,
+    ResponseReasoningItem,
+    ResponseReasoningSummaryTextDeltaEvent,
+    ResponseTextDeltaEvent,
+)
+from openai.types.responses.response_function_web_search import ActionSearch
+from openai.types.responses.response_reasoning_item import Summary
+from openai.types.responses.response_usage import OutputTokensDetails
+
+from ai_sdk_stream_python import StreamContext
+from ai_sdk_stream_python.contrib.openai_agents import (
+    SDK_DEFAULT_TOOL_ERROR,
+    NestedAgentTranscripts,
+    agent_tool_stream_handler,
+    consume_agent_stream,
+    unwrap_subagent_output,
+)
+
+MAIN = Agent(name="Main")
+HELPER = Agent(name="Helper")
+RESEARCHER = Agent(name="Researcher")
+
+# ---------------------------------------------------------------------------
+# Event builders
+# ---------------------------------------------------------------------------
+
+
+def text(delta: str, item_id: str = "msg_1") -> RawResponsesStreamEvent:
+    return RawResponsesStreamEvent(
+        data=ResponseTextDeltaEvent(
+            content_index=0,
+            delta=delta,
+            item_id=item_id,
+            logprobs=[],
+            output_index=0,
+            sequence_number=0,
+            type="response.output_text.delta",
+        )
+    )
+
+
+def reasoning(delta: str, item_id: str = "rs_1") -> RawResponsesStreamEvent:
+    return RawResponsesStreamEvent(
+        data=ResponseReasoningSummaryTextDeltaEvent(
+            delta=delta,
+            item_id=item_id,
+            output_index=0,
+            sequence_number=0,
+            summary_index=0,
+            type="response.reasoning_summary_text.delta",
+        )
+    )
+
+
+def reasoning_done(item_id: str, summary: str) -> RawResponsesStreamEvent:
+    return RawResponsesStreamEvent(
+        data=ResponseOutputItemDoneEvent(
+            item=ResponseReasoningItem(
+                id=item_id,
+                summary=[Summary(text=summary, type="summary_text")],
+                type="reasoning",
+            ),
+            output_index=0,
+            sequence_number=0,
+            type="response.output_item.done",
+        )
+    )
+
+
+def reasoning_item(item_id: str, summary: str, agent: Agent = MAIN):
+    return RunItemStreamEvent(
+        name="reasoning_item_created",
+        item=ReasoningItem(
+            agent=agent,
+            raw_item=ResponseReasoningItem(
+                id=item_id,
+                summary=[Summary(text=summary, type="summary_text")],
+                type="reasoning",
+            ),
+        ),
+    )
+
+
+def fn_call(
+    call_id: str, name: str, args: dict[str, Any] | None = None
+) -> ResponseFunctionToolCall:
+    return ResponseFunctionToolCall(
+        arguments=json.dumps(args or {}),
+        call_id=call_id,
+        name=name,
+        type="function_call",
+        id=f"fc_{call_id}",
+    )
+
+
+def fn_call_done(
+    call_id: str, name: str, args: dict[str, Any] | None = None
+) -> RawResponsesStreamEvent:
+    """The raw item the model emits for a call — before the SDK runs the tool."""
+    return RawResponsesStreamEvent(
+        data=ResponseOutputItemDoneEvent(
+            item=fn_call(call_id, name, args),
+            output_index=0,
+            sequence_number=0,
+            type="response.output_item.done",
+        )
+    )
+
+
+def tool_called(
+    call_id: str, name: str, args: dict[str, Any], agent: Agent = MAIN
+) -> RunItemStreamEvent:
+    return RunItemStreamEvent(
+        name="tool_called",
+        item=ToolCallItem(agent=agent, raw_item=fn_call(call_id, name, args)),
+    )
+
+
+def tool_output(call_id: str, output: Any, agent: Agent = MAIN) -> RunItemStreamEvent:
+    return RunItemStreamEvent(
+        name="tool_output",
+        item=ToolCallOutputItem(
+            agent=agent,
+            raw_item={
+                "call_id": call_id,
+                "output": str(output),
+                "type": "function_call_output",
+            },
+            output=output,
+        ),
+    )
+
+
+def message(text_: str, agent: Agent) -> RunItemStreamEvent:
+    return RunItemStreamEvent(
+        name="message_output_created",
+        item=MessageOutputItem(
+            agent=agent,
+            raw_item=ResponseOutputMessage(
+                id="msg_x",
+                content=[
+                    ResponseOutputText(annotations=[], text=text_, type="output_text")
+                ],
+                role="assistant",
+                status="completed",
+                type="message",
+            ),
+        ),
+    )
+
+
+def handoff(source: Agent, target: Agent) -> list[RunItemStreamEvent]:
+    call = ResponseFunctionToolCall(
+        arguments="{}",
+        call_id="call_h",
+        name=f"transfer_to_{target.name.lower()}",
+        type="function_call",
+    )
+    return [
+        RunItemStreamEvent(
+            name="handoff_requested", item=HandoffCallItem(agent=source, raw_item=call)
+        ),
+        RunItemStreamEvent(
+            name="handoff_occured",
+            item=HandoffOutputItem(
+                agent=source,
+                raw_item={
+                    "call_id": "call_h",
+                    "output": "{}",
+                    "type": "function_call_output",
+                },
+                source_agent=source,
+                target_agent=target,
+            ),
+        ),
+    ]
+
+
+def agent_updated(agent: Agent) -> AgentUpdatedStreamEvent:
+    return AgentUpdatedStreamEvent(new_agent=agent)
+
+
+# ---------------------------------------------------------------------------
+# Fake RunResultStreaming
+# ---------------------------------------------------------------------------
+
+
+class FakeRun:
+    """Stands in for ``RunResultStreaming``.
+
+    *script* items are stream events, or async callables that run in-between
+    (simulating the SDK invoking ``on_stream`` while a tool executes).
+    """
+
+    def __init__(
+        self,
+        script: list[Any],
+        *,
+        usage: Usage | None = None,
+        raise_exc: BaseException | None = None,
+        hang: bool = False,
+    ) -> None:
+        self.script = script
+        self.raise_exc = raise_exc
+        self.hang = hang
+        self.is_complete = False
+        self.cancelled = False
+        self.context_wrapper = type("CW", (), {"usage": usage or Usage()})()
+        self.yielded = asyncio.Event()
+
+    def cancel(self, mode: str = "immediate") -> None:
+        self.cancelled = True
+        self.is_complete = True
+
+    async def stream_events(self) -> AsyncIterator[Any]:
+        for step in self.script:
+            if callable(step):
+                await step()  # type: ignore[misc]
+                continue
+            yield step
+            self.yielded.set()
+        if self.raise_exc is not None:
+            self.is_complete = True
+            raise self.raise_exc
+        if self.hang:
+            await asyncio.Event().wait()
+        self.is_complete = True
+
+
+async def collect(ctx: StreamContext) -> list[dict]:
+    events = []
+    async for raw in ctx.stream():
+        body = raw.strip().removeprefix("data: ")
+        if body == "[DONE]":
+            break
+        events.append(json.loads(body))
+    return events
+
+
+async def run_agent(run: FakeRun, **kwargs: Any) -> tuple[list[dict], StreamContext]:
+    ctx = StreamContext(collect=True)
+
+    async def work(ctx: StreamContext) -> None:
+        await consume_agent_stream(run, ctx, **kwargs)  # type: ignore[arg-type]
+
+    await ctx.run(work)
+    return await collect(ctx), ctx
+
+
+def types(events: list[dict]) -> list[str]:
+    return [e["type"] for e in events]
+
+
+# ---------------------------------------------------------------------------
+# Tests
+# ---------------------------------------------------------------------------
+
+
+async def test_text_only_run():
+    events, ctx = await run_agent(
+        FakeRun([agent_updated(MAIN), text("Hel"), text("lo")])
+    )
+    assert types(events) == [
+        "start",
+        "start-step",
+        "text-start",
+        "text-delta",
+        "text-delta",
+        "text-end",
+        "finish-step",
+        "finish",
+    ]
+    assert ctx.record is not None
+    assert ctx.record.text == "Hello"
+
+
+async def test_reasoning_then_text():
+    events, ctx = await run_agent(
+        FakeRun(
+            [
+                agent_updated(MAIN),
+                reasoning("think"),
+                reasoning("ing"),
+                reasoning_item("rs_1", "thinking"),  # already streamed → skipped
+                text("answer"),
+            ]
+        )
+    )
+    assert types(events)[2:9] == [
+        "reasoning-start",
+        "reasoning-delta",
+        "reasoning-delta",
+        "reasoning-end",
+        "text-start",
+        "text-delta",
+        "text-end",
+    ]
+    assert ctx.record is not None
+    assert ctx.record.reasoning == "thinking"
+
+
+async def test_reasoning_item_written_before_text_when_run_item_arrives_late():
+    """The SDK emits reasoning_item_created after the item's text streamed."""
+    events, ctx = await run_agent(
+        FakeRun(
+            [
+                agent_updated(MAIN),
+                reasoning_done("rs_1", "summary only"),
+                text("answer"),
+                reasoning_item("rs_1", "summary only"),  # late; must not duplicate
+            ]
+        )
+    )
+    t = types(events)
+    assert t.index("reasoning-delta") < t.index("text-delta")
+    assert t.count("reasoning-delta") == 1
+    assert ctx.record is not None
+    assert ctx.record.reasoning == "summary only"
+
+
+async def test_unstreamed_reasoning_item_written_from_summary():
+    events, _ = await run_agent(FakeRun([reasoning_item("rs_9", "summary only")]))
+    deltas = [e["delta"] for e in events if e["type"] == "reasoning-delta"]
+    assert deltas == ["summary only"]
+
+
+async def test_parallel_tool_calls_interleaved_outputs():
+    events, ctx = await run_agent(
+        FakeRun(
+            [
+                agent_updated(MAIN),
+                tool_called("call_a", "weather", {"city": "Paris"}),
+                tool_called("call_b", "weather", {"city": "Rome"}),
+                tool_output("call_b", "sunny"),
+                tool_output("call_a", "rainy"),
+                text("done"),
+            ]
+        )
+    )
+    inputs = {
+        e["toolCallId"]: e["input"]
+        for e in events
+        if e["type"] == "tool-input-available"
+    }
+    outputs = [
+        (e["toolCallId"], e["output"])
+        for e in events
+        if e["type"] == "tool-output-available"
+    ]
+    assert inputs == {"call_a": {"city": "Paris"}, "call_b": {"city": "Rome"}}
+    assert outputs == [("call_b", "sunny"), ("call_a", "rainy")]
+    assert ctx.record is not None
+    assert {tc.tool_call_id: tc.output for tc in ctx.record.tool_calls} == {
+        "call_a": "rainy",
+        "call_b": "sunny",
+    }
+
+
+async def test_tool_error_default_message_and_exception():
+    events, _ = await run_agent(
+        FakeRun(
+            [
+                tool_called("c1", "flaky", {}),
+                tool_called("c2", "boom", {}),
+                tool_output("c1", SDK_DEFAULT_TOOL_ERROR),
+                tool_output("c2", ValueError("bad input")),
+            ]
+        )
+    )
+    errors = {
+        e["toolCallId"]: e["errorText"]
+        for e in events
+        if e["type"] == "tool-output-error"
+    }
+    assert errors == {"c1": SDK_DEFAULT_TOOL_ERROR, "c2": "bad input"}
+    assert "tool-output-available" not in types(events)
+
+
+async def test_tool_error_custom_detector():
+    def detect(item: Any) -> str | None:
+        out = item.output
+        return (
+            out.removeprefix("ERR:")
+            if isinstance(out, str) and out.startswith("ERR:")
+            else None
+        )
+
+    events, _ = await run_agent(
+        FakeRun([tool_called("c1", "t", {}), tool_output("c1", "ERR:nope")]),
+        detect_tool_error=detect,
+    )
+    assert [e["errorText"] for e in events if e["type"] == "tool-output-error"] == [
+        "nope"
+    ]
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        f"{SDK_DEFAULT_TOOL_ERROR} Error: private exception",
+        "Tool 'research' timed out after 0.1 seconds.",
+    ],
+)
+async def test_sdk_failure_strings_preserve_nested_activity(failure: str):
+    def script(t: NestedAgentTranscripts) -> list[Any]:
+        child = nested_via(t, RESEARCHER, fn_call("c", "research"))
+        return [
+            tool_called("c", "research", {}),
+            child(text("partial")),
+            tool_output("c", failure),
+        ]
+
+    events, ctx, _ = await run_nested(script)
+    assert tool_outputs(events, "c")[-1]["type"] == "tool-output-error"
+    assert "private exception" not in json.dumps(events)
+    assert ctx.record is not None
+    assert child_texts(ctx.record.tool_calls[0].preliminary_output) == ["partial"]
+
+
+async def test_hosted_tool_completed_immediately():
+    web = RunItemStreamEvent(
+        name="tool_called",
+        item=ToolCallItem(
+            agent=MAIN,
+            raw_item=ResponseFunctionWebSearch(
+                id="ws_1",
+                action=ActionSearch(type="search", query="news"),
+                status="completed",
+                type="web_search_call",
+            ),
+        ),
+    )
+    events, _ = await run_agent(FakeRun([web]))
+    start = next(e for e in events if e["type"] == "tool-input-start")
+    out = next(e for e in events if e["type"] == "tool-output-available")
+    assert start["toolCallId"] == out["toolCallId"] == "ws_1"
+    assert out["output"]["status"] == "completed"
+
+
+async def test_handoff_note_and_new_step():
+    events, _ = await run_agent(
+        FakeRun(
+            [
+                agent_updated(MAIN),
+                text("let me transfer you"),
+                *handoff(MAIN, HELPER),
+                agent_updated(HELPER),
+                text("hi, helper here"),
+            ]
+        )
+    )
+    notes = [e["delta"] for e in events if e["type"] == "reasoning-delta"]
+    assert notes == ["Handing off to Helper"]
+    assert types(events).count("start-step") == 2
+    assert types(events).count("finish-step") == 2
+    # handoff_requested does not create a tool part
+    assert "tool-input-start" not in types(events)
+
+
+async def test_handoff_notes_opt_out():
+    events, _ = await run_agent(
+        FakeRun([*handoff(MAIN, HELPER), text("x")]), handoff_notes=False
+    )
+    assert "reasoning-delta" not in types(events)
+
+
+async def test_mcp_events_ignored_by_default_and_hook_opt_in():
+    from agents.items import MCPListToolsItem
+    from openai.types.responses.response_output_item import McpListTools
+
+    mcp = RunItemStreamEvent(
+        name="mcp_list_tools",
+        item=MCPListToolsItem(
+            agent=MAIN,
+            raw_item=McpListTools(
+                id="m1", server_label="srv", tools=[], type="mcp_list_tools"
+            ),
+        ),
+    )
+    events, _ = await run_agent(FakeRun([mcp, text("x")]))
+    assert types(events) == [
+        "start",
+        "start-step",
+        "text-start",
+        "text-delta",
+        "text-end",
+        "finish-step",
+        "finish",
+    ]
+
+    seen: list[str] = []
+
+    async def hook(event: Any, ctx: StreamContext) -> None:
+        seen.append(event.name)
+        await ctx.write_data("mcp", {"server": event.item.raw_item.server_label})
+
+    events, _ = await run_agent(FakeRun([mcp]), on_mcp_event=hook)
+    assert seen == ["mcp_list_tools"]
+    assert any(e["type"] == "data-mcp" for e in events)
+
+
+async def test_usage_copied_to_record():
+    usage = Usage(
+        requests=1,
+        input_tokens=100,
+        output_tokens=50,
+        output_tokens_details=OutputTokensDetails(reasoning_tokens=20),
+        total_tokens=150,
+    )
+    _, ctx = await run_agent(FakeRun([text("hi")], usage=usage))
+    assert ctx.record is not None
+    assert ctx.record.prompt_tokens == 100
+    assert ctx.record.reasoning_tokens == 20
+    assert ctx.record.answer_tokens == 30
+
+
+async def test_stream_exception_goes_through_ctx_run_error_path():
+    run = FakeRun(
+        [text("partial")], raise_exc=MaxTurnsExceeded("Max turns (3) exceeded")
+    )
+    events, _ = await run_agent(run)
+    assert events[-1] == {"type": "error", "errorText": "Max turns (3) exceeded"}
+    assert not run.cancelled  # the run had already ended on its own
+
+
+async def test_cancellation_mid_run_cancels_agent_run():
+    run = FakeRun([text("partial")], hang=True)
+    ctx = StreamContext()
+    task = asyncio.create_task(consume_agent_stream(run, ctx))  # type: ignore[arg-type]
+    await run.yielded.wait()
+    await asyncio.sleep(0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert run.cancelled
+
+
+async def test_consumer_disconnect_cancels_idle_run_and_keeps_partial_transcript():
+    ctx = StreamContext(collect=True)
+    nested = NestedAgentTranscripts(ctx, throttle=60)
+    child = nested_via(nested, RESEARCHER, fn_call("id", "research"))
+    run = FakeRun(
+        [fn_call_done("id", "research"), child(text("first")), child(text(" second"))],
+        hang=True,
+    )
+
+    async def work(ctx: StreamContext) -> None:
+        await consume_agent_stream(run, ctx, nested=nested)  # type: ignore[arg-type]
+
+    task = await ctx.run(work)
+    stream = ctx.stream()
+    await anext(stream)
+    await stream.aclose()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, 1)
+    assert run.cancelled
+    await child(text("too late"))()
+    assert ctx.record is not None
+    call = ctx.record.tool_calls[0]
+    assert call.state == "output-error"
+    assert child_texts(call.preliminary_output) == ["first second"]
+
+
+async def test_chat_completions_deltas_in_parent_and_child():
+    def chunk(reasoning: str, content: str) -> Any:
+        return SimpleNamespace(
+            type="raw_response_event",
+            data=SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        delta=SimpleNamespace(
+                            reasoning_content=reasoning, content=content
+                        )
+                    )
+                ]
+            ),
+        )
+
+    def script(t: NestedAgentTranscripts) -> list[Any]:
+        child = nested_via(t, RESEARCHER, fn_call("c", "research"))
+        return [
+            tool_called("c", "research", {}),
+            child(chunk("plan", "answer")),
+            tool_output("c", "ok"),
+            chunk("parent plan", "parent answer"),
+        ]
+
+    events, ctx, _ = await run_nested(script)
+    assert ctx.record is not None
+    assert ctx.record.reasoning == "parent plan"
+    assert ctx.record.text == "parent answer"
+    parts = tool_outputs(events, "c")[-1]["output"]["message"]["parts"]
+    assert [(p["type"], p["text"]) for p in parts[1:]] == [
+        ("reasoning", "plan"),
+        ("text", "answer"),
+    ]
+
+
+async def test_ctx_aborted_mid_run_cancels_agent_run():
+    ctx = StreamContext()
+
+    async def abort() -> None:
+        await ctx.abort("client disconnected")
+
+    run = FakeRun([text("partial"), abort, text("never")])
+    await consume_agent_stream(run, ctx)  # type: ignore[arg-type]
+    assert run.cancelled
+    events = await collect(ctx)
+    assert [e["delta"] for e in events if e["type"] == "text-delta"] == ["partial"]
+    assert events[-1]["type"] == "abort"
+
+
+async def test_nested_as_tool_run_with_on_stream():
+    """Two sub-agents run in parallel as tools; their activity becomes
+    reasoning notes and never leaks into the top-level text part."""
+    ctx = StreamContext(collect=True)
+    on_stream = agent_tool_stream_handler(ctx)
+    parent_a = fn_call("call_a", "research", {"q": "a"})
+    parent_b = fn_call("call_b", "research", {"q": "b"})
+
+    def nested(event: Any, agent: Agent, parent: ResponseFunctionToolCall):
+        async def emit() -> None:
+            await on_stream({"event": event, "agent": agent, "tool_call": parent})
+
+        return emit
+
+    run = FakeRun(
+        [
+            agent_updated(MAIN),
+            tool_called("call_a", "research", {"q": "a"}),
+            tool_called("call_b", "research", {"q": "b"}),
+            nested(agent_updated(RESEARCHER), RESEARCHER, parent_a),
+            nested(text("inner text A"), RESEARCHER, parent_a),
+            nested(tool_called("in_1", "search", {}, RESEARCHER), RESEARCHER, parent_a),
+            nested(text("inner text B"), HELPER, parent_b),
+            nested(tool_output("in_1", "hits", RESEARCHER), RESEARCHER, parent_a),
+            nested(message("found A", RESEARCHER), RESEARCHER, parent_a),
+            nested(message("found B", HELPER), HELPER, parent_b),
+            tool_output("call_b", "B"),
+            tool_output("call_a", "A"),
+            text("final answer"),
+        ]
+    )
+
+    async def work(ctx: StreamContext) -> None:
+        await consume_agent_stream(run, ctx)  # type: ignore[arg-type]
+
+    await ctx.run(work)
+    events = await collect(ctx)
+
+    text_deltas = [e["delta"] for e in events if e["type"] == "text-delta"]
+    assert text_deltas == ["final answer"]
+    reasoning_text = "".join(
+        e["delta"] for e in events if e["type"] == "reasoning-delta"
+    )
+    assert reasoning_text == (
+        "[Researcher] Calling search\n\n[Researcher] found A\n\n[Helper] found B"
+    )
+    # Only the two parent tool parts exist, resolved by call_id.
+    assert [e["toolCallId"] for e in events if e["type"] == "tool-input-start"] == [
+        "call_a",
+        "call_b",
+    ]
+    assert [
+        (e["toolCallId"], e["output"])
+        for e in events
+        if e["type"] == "tool-output-available"
+    ] == [("call_b", "B"), ("call_a", "A")]
+    # Nested agent_updated must not open a new top-level step.
+    assert types(events).count("start-step") == 1
+
+
+async def test_nested_tool_calls_as_tool_parts():
+    ctx = StreamContext()
+    on_stream = agent_tool_stream_handler(ctx, nested_tool_calls=True)
+    parent = fn_call("call_a", "research")
+
+    async def work(ctx: StreamContext) -> None:
+        await ctx.begin_tool_call("research", {}, tool_call_id="call_a")
+        for ev in [
+            tool_called("in_1", "search", {"q": "x"}, RESEARCHER),
+            tool_output("in_1", "hits", RESEARCHER),
+            tool_called("in_2", "fetch", {}, RESEARCHER),
+            tool_output("in_2", SDK_DEFAULT_TOOL_ERROR, RESEARCHER),
+        ]:
+            await on_stream({"event": ev, "agent": RESEARCHER, "tool_call": parent})
+        await ctx.complete_tool_call("call_a", "done")
+
+    await ctx.run(work)
+    events = await collect(ctx)
+    assert [e["toolCallId"] for e in events if e["type"] == "tool-input-start"] == [
+        "call_a",
+        "in_1",
+        "in_2",
+    ]
+    assert ("in_1", "hits") in [
+        (e["toolCallId"], e["output"])
+        for e in events
+        if e["type"] == "tool-output-available"
+    ]
+    assert [e["toolCallId"] for e in events if e["type"] == "tool-output-error"] == [
+        "in_2"
+    ]
+    assert "reasoning-delta" not in types(events)
+
+
+async def test_nested_handler_noop_after_finish():
+    ctx = StreamContext()
+    on_stream = agent_tool_stream_handler(ctx)
+    await ctx.finish()
+    await on_stream(
+        {"event": message("late", RESEARCHER), "agent": RESEARCHER, "tool_call": None}
+    )
+    assert types(await collect(ctx)) == ["start", "finish"]
+
+
+# ---------------------------------------------------------------------------
+# NestedAgentTranscripts — sub-agent transcripts as preliminary tool results
+# ---------------------------------------------------------------------------
+
+
+def nested_via(
+    transcripts: NestedAgentTranscripts,
+    agent: Agent,
+    parent: ResponseFunctionToolCall | None,
+):
+    """Return ``ev -> async callable`` that feeds *ev* to the handler."""
+
+    def wrap(event: Any):
+        async def emit() -> None:
+            await transcripts.on_stream(
+                {"event": event, "agent": agent, "tool_call": parent}  # type: ignore[typeddict-item]
+            )
+
+        return emit
+
+    return wrap
+
+
+def tool_outputs(events: list[dict], call_id: str) -> list[dict]:
+    return [
+        e
+        for e in events
+        if e["type"] in ("tool-output-available", "tool-output-error")
+        and e["toolCallId"] == call_id
+    ]
+
+
+def child_texts(output: dict) -> list[str]:
+    return [p["text"] for p in output["message"]["parts"] if p["type"] == "text"]
+
+
+async def run_nested(
+    script_fn: Any, **kwargs: Any
+) -> tuple[list[dict], StreamContext, FakeRun]:
+    ctx = StreamContext(collect=True)
+    transcripts = NestedAgentTranscripts(ctx, throttle=0, **kwargs)
+    run = FakeRun(script_fn(transcripts))
+
+    async def work(ctx: StreamContext) -> None:
+        await consume_agent_stream(run, ctx, nested=transcripts)  # type: ignore[arg-type]
+
+    await ctx.run(work)
+    return await collect(ctx), ctx, run
+
+
+async def test_child_text_streams_into_parent_card_before_return():
+    parent = fn_call("call_a", "research", {"q": "x"})
+
+    def script(t: NestedAgentTranscripts) -> list[Any]:
+        child = nested_via(t, RESEARCHER, parent)
+        return [
+            tool_called("call_a", "research", {"q": "x"}),
+            child(text("child ", item_id="msg_x")),
+            child(text("answer", item_id="msg_x")),
+            child(message("child answer", RESEARCHER)),
+            tool_output("call_a", "concise result"),
+            text("final"),
+        ]
+
+    events, ctx, _ = await run_nested(script)
+    outs = tool_outputs(events, "call_a")
+    assert [o.get("preliminary") for o in outs] == [True, True, True, None]
+    # Snapshots accumulate (not aliased to later mutable state).
+    assert [child_texts(o["output"]) for o in outs] == [
+        ["child "],
+        ["child answer"],
+        ["child answer"],
+        ["child answer"],
+    ]
+    first = outs[0]["output"]
+    assert first["kind"] == "subagent"
+    assert first["version"] == 1
+    assert first["agentName"] == "Researcher"
+    assert first["message"]["id"] == "child_call_a"
+    assert first["message"]["parts"][0] == {"type": "step-start"}
+    assert first["message"]["parts"][1]["state"] == "streaming"
+    final = outs[-1]["output"]
+    assert final["result"] == "concise result"
+    assert final["message"]["parts"][1]["state"] == "done"
+    # Child text never reaches the parent text part.
+    assert [e["delta"] for e in events if e["type"] == "text-delta"] == ["final"]
+    assert "reasoning-delta" not in types(events)
+    # Parent input comes before any output; exactly one finish.
+    idx = types(events)
+    assert idx.index("tool-input-available") < idx.index("tool-output-available")
+    assert idx.count("finish") == 1
+    assert ctx.record is not None
+    tc = ctx.record.tool_calls[0]
+    assert tc.state == "output-available"
+    assert tc.output["result"] == "concise result"
+
+
+async def test_parallel_same_agent_with_colliding_child_ids_stay_separate():
+    pa = fn_call("call_a", "research", {"q": "a"})
+    pb = fn_call("call_b", "research", {"q": "b"})
+
+    def script(t: NestedAgentTranscripts) -> list[Any]:
+        a = nested_via(t, RESEARCHER, pa)
+        b = nested_via(t, RESEARCHER, pb)
+        return [
+            tool_called("call_a", "research", {"q": "a"}),
+            tool_called("call_b", "research", {"q": "b"}),
+            a(text("A1", item_id="msg_1")),
+            b(text("B1", item_id="msg_1")),
+            a(text("A2", item_id="msg_1")),
+            b(text("B2", item_id="msg_1")),
+            tool_output("call_b", "B"),
+            tool_output("call_a", "A"),
+        ]
+
+    events, _, _ = await run_nested(script)
+    final_a = tool_outputs(events, "call_a")[-1]["output"]
+    final_b = tool_outputs(events, "call_b")[-1]["output"]
+    assert child_texts(final_a) == ["A1A2"]
+    assert child_texts(final_b) == ["B1B2"]
+    assert final_a["result"] == "A"
+    assert final_b["result"] == "B"
+
+
+async def test_nested_tools_render_inside_child_transcript():
+    parent = fn_call("call_a", "research")
+
+    def script(t: NestedAgentTranscripts) -> list[Any]:
+        child = nested_via(t, RESEARCHER, parent)
+        return [
+            tool_called("call_a", "research", {}),
+            child(fn_call_done("in_1", "search", {"q": "x"})),
+            child(tool_called("in_1", "search", {"q": "x"}, RESEARCHER)),
+            child(tool_output("in_1", "hits", RESEARCHER)),
+            child(tool_called("in_2", "fetch", {}, RESEARCHER)),
+            child(tool_output("in_2", SDK_DEFAULT_TOOL_ERROR, RESEARCHER)),
+            tool_output("call_a", "done"),
+        ]
+
+    events, _, _ = await run_nested(script)
+    # Nested tools are not top-level tool parts.
+    assert [e["toolCallId"] for e in events if e["type"] == "tool-input-start"] == [
+        "call_a"
+    ]
+    parts = tool_outputs(events, "call_a")[-1]["output"]["message"]["parts"]
+    tools = [p for p in parts if p["type"] == "dynamic-tool"]
+    assert tools == [
+        {
+            "type": "dynamic-tool",
+            "toolName": "search",
+            "toolCallId": "in_1",
+            "state": "output-available",
+            "input": {"q": "x"},
+            "output": "hits",
+        },
+        {
+            "type": "dynamic-tool",
+            "toolName": "fetch",
+            "toolCallId": "in_2",
+            "state": "output-error",
+            "input": {},
+            "errorText": SDK_DEFAULT_TOOL_ERROR,
+        },
+    ]
+
+
+async def test_completed_message_does_not_duplicate_streamed_text():
+    parent = fn_call("call_a", "research")
+
+    def script(t: NestedAgentTranscripts) -> list[Any]:
+        child = nested_via(t, RESEARCHER, parent)
+        return [
+            tool_called("call_a", "research", {}),
+            child(text("hello", item_id="msg_x")),
+            child(message("hello", RESEARCHER)),  # id msg_x
+            child(reasoning("thinking", item_id="rs_9")),
+            child(reasoning_item("rs_9", "thinking", RESEARCHER)),
+            child(message("hello", RESEARCHER)),
+            tool_output("call_a", "ok"),
+        ]
+
+    events, _, _ = await run_nested(script)
+    parts = tool_outputs(events, "call_a")[-1]["output"]["message"]["parts"]
+    assert [(p["type"], p.get("text")) for p in parts] == [
+        ("step-start", None),
+        ("text", "hello"),
+        ("reasoning", "thinking"),
+    ]
+
+
+def response_created() -> Any:
+    return SimpleNamespace(
+        type="raw_response_event", data=SimpleNamespace(type="response.created")
+    )
+
+
+async def test_fake_item_ids_are_scoped_to_one_model_response():
+    """Chat Completions models reuse ``__fake_id__`` for every item."""
+    parent = fn_call("call_a", "research")
+    fake = "__fake_id__"
+
+    def script(t: NestedAgentTranscripts) -> list[Any]:
+        child = nested_via(t, RESEARCHER, parent)
+        return [
+            tool_called("call_a", "research", {}),
+            child(response_created()),
+            child(text("first", item_id=fake)),
+            child(tool_called("in_1", "search", {}, RESEARCHER)),
+            child(tool_output("in_1", "hits", RESEARCHER)),
+            child(response_created()),
+            child(text("second", item_id=fake)),
+            child(message("second", RESEARCHER)),
+            tool_output("call_a", "ok"),
+        ]
+
+    events, _, _ = await run_nested(script)
+    parts = tool_outputs(events, "call_a")[-1]["output"]["message"]["parts"]
+    assert [(p["type"], p.get("text")) for p in parts] == [
+        ("step-start", None),
+        ("text", "first"),
+        ("dynamic-tool", None),
+        ("step-start", None),
+        ("text", "second"),
+    ]
+
+
+async def test_non_streamed_message_is_added_once():
+    parent = fn_call("call_a", "research")
+
+    def script(t: NestedAgentTranscripts) -> list[Any]:
+        child = nested_via(t, RESEARCHER, parent)
+        return [
+            tool_called("call_a", "research", {}),
+            child(reasoning_item("rs_1", "plan", RESEARCHER)),
+            child(message("whole", RESEARCHER)),
+            tool_output("call_a", "ok"),
+        ]
+
+    events, _, _ = await run_nested(script, include_reasoning=False)
+    parts = tool_outputs(events, "call_a")[-1]["output"]["message"]["parts"]
+    assert [(p["type"], p.get("text")) for p in parts] == [
+        ("step-start", None),
+        ("text", "whole"),
+    ]
+
+
+async def test_callback_before_parent_tool_called_is_buffered():
+    parent = fn_call("call_a", "research")
+
+    def script(t: NestedAgentTranscripts) -> list[Any]:
+        child = nested_via(t, RESEARCHER, parent)
+        return [
+            child(text("early")),
+            tool_called("call_a", "research", {}),
+            tool_output("call_a", "ok"),
+        ]
+
+    events, _, _ = await run_nested(script)
+    ts = types(events)
+    assert ts.index("tool-input-available") < ts.index("tool-output-available")
+    outs = tool_outputs(events, "call_a")
+    assert [o.get("preliminary") for o in outs] == [True, None]
+    assert child_texts(outs[0]["output"]) == ["early"]
+
+
+async def test_failed_subagent_keeps_partial_transcript():
+    parent = fn_call("call_a", "research")
+
+    def script(t: NestedAgentTranscripts) -> list[Any]:
+        child = nested_via(t, RESEARCHER, parent)
+        return [
+            tool_called("call_a", "research", {}),
+            child(text("partial")),
+            tool_output("call_a", SDK_DEFAULT_TOOL_ERROR),
+        ]
+
+    events, ctx, _ = await run_nested(script)
+    outs = tool_outputs(events, "call_a")
+    assert outs[-1]["type"] == "tool-output-error"
+    assert outs[-1]["errorText"] == SDK_DEFAULT_TOOL_ERROR
+    assert ctx.record is not None
+    tc = ctx.record.tool_calls[0]
+    assert tc.state == "output-error"
+    assert tc.output is None
+    assert child_texts(tc.preliminary_output) == ["partial"]
+
+
+async def test_cancellation_stops_late_writes_and_timers():
+    ctx = StreamContext()
+    transcripts = NestedAgentTranscripts(ctx, throttle=10)
+    parent = fn_call("call_a", "research")
+    child = nested_via(transcripts, RESEARCHER, parent)
+    run = FakeRun(
+        [tool_called("call_a", "research", {}), child(text("a")), child(text("b"))],
+        hang=True,
+    )
+    task = asyncio.create_task(consume_agent_stream(run, ctx, nested=transcripts))  # type: ignore[arg-type]
+    await run.yielded.wait()
+    await asyncio.sleep(0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert run.cancelled
+    # The throttled trailing snapshot was cancelled; late callbacks are ignored.
+    assert transcripts._runs == {}
+    await child(text("late"))()
+    await ctx.finish()
+    events = await collect(ctx)
+    outs = tool_outputs(events, "call_a")
+    # The card is resolved instead of staying "running" forever.
+    assert [o["type"] for o in outs] == ["tool-output-available", "tool-output-error"]
+    assert child_texts(outs[0]["output"]) == ["a"]
+    data = [e for e in events if e["type"] == "data-subagent-transcript"]
+    assert len(data) == 1
+    assert data[0]["id"] == "subagent_call_a"
+    assert data[0]["data"]["toolCallId"] == "call_a"
+    assert child_texts(data[0]["data"]) == ["ab"]
+    assert {p["state"] for p in data[0]["data"]["message"]["parts"][1:]} == {"done"}
+
+
+async def test_throttle_coalesces_deltas_and_flushes_trailing_edge():
+    ctx = StreamContext()
+    transcripts = NestedAgentTranscripts(ctx, throttle=0.05)
+    parent = fn_call("call_a", "research")
+    child = nested_via(transcripts, RESEARCHER, parent)
+
+    async def pause() -> None:
+        await asyncio.sleep(0.1)
+
+    run = FakeRun(
+        [
+            tool_called("call_a", "research", {}),
+            child(text("a")),
+            child(text("b")),
+            child(text("c")),
+            pause,  # trailing-edge timer fires here
+            tool_output("call_a", "ok"),
+        ]
+    )
+
+    async def work(ctx: StreamContext) -> None:
+        await consume_agent_stream(run, ctx, nested=transcripts)  # type: ignore[arg-type]
+
+    await ctx.run(work)
+    events = await collect(ctx)
+    outs = tool_outputs(events, "call_a")
+    assert [(child_texts(o["output"]), o.get("preliminary")) for o in outs] == [
+        (["a"], True),
+        (["abc"], True),
+        (["abc"], None),
+    ]
+
+
+async def test_missing_originating_tool_call_is_dropped():
+    def script(t: NestedAgentTranscripts) -> list[Any]:
+        child = nested_via(t, RESEARCHER, None)
+        return [child(text("orphan")), text("final")]
+
+    events, _, _ = await run_nested(script)
+    assert "tool-output-available" not in types(events)
+    assert [e["delta"] for e in events if e["type"] == "text-delta"] == ["final"]
+
+
+async def test_adapter_failure_surfaces_as_request_error():
+    def boom(item: Any) -> str | None:
+        raise ValueError("detector exploded")
+
+    parent = fn_call("call_a", "research")
+
+    def script(t: NestedAgentTranscripts) -> list[Any]:
+        child = nested_via(t, RESEARCHER, parent)
+        return [
+            tool_called("call_a", "research", {}),
+            child(tool_called("in_1", "search", {}, RESEARCHER)),
+            child(tool_output("in_1", "hits", RESEARCHER)),
+            tool_output("call_a", "ok"),
+        ]
+
+    events, ctx, _ = await run_nested(script, detect_tool_error=boom)
+    assert events[-1] == {"type": "error", "errorText": "detector exploded"}
+    # Never a successful final result — the card is failed, not left running.
+    outs = tool_outputs(events, "call_a")
+    assert [o["type"] for o in outs if o.get("preliminary") is None] == [
+        "tool-output-error"
+    ]
+    assert ctx.record is not None
+    assert ctx.record.tool_calls[0].state == "output-error"
+
+
+async def test_handoff_inside_child_is_recorded_as_data_part():
+    parent = fn_call("call_a", "research")
+
+    def script(t: NestedAgentTranscripts) -> list[Any]:
+        child = nested_via(t, RESEARCHER, parent)
+        return [
+            tool_called("call_a", "research", {}),
+            *[child(e) for e in handoff(RESEARCHER, HELPER)],
+            child(agent_updated(HELPER)),
+            child(text("helper says")),
+            tool_output("call_a", "ok"),
+        ]
+
+    events, _, _ = await run_nested(script)
+    parts = tool_outputs(events, "call_a")[-1]["output"]["message"]["parts"]
+    assert parts == [
+        {"type": "step-start"},
+        {"type": "data-handoff", "data": {"from": "Researcher", "to": "Helper"}},
+        {"type": "step-start"},
+        {"type": "text", "text": "helper says", "state": "done"},
+    ]
+    assert types(events).count("start-step") == 1
+
+
+async def test_tools_without_transcript_are_unchanged():
+    def script(t: NestedAgentTranscripts) -> list[Any]:
+        return [tool_called("call_w", "weather", {}), tool_output("call_w", "sunny")]
+
+    events, _, _ = await run_nested(script)
+    assert [
+        (e["output"], e.get("preliminary")) for e in tool_outputs(events, "call_w")
+    ] == [("sunny", None)]
+
+
+async def test_final_envelope_unwraps_to_the_model_result():
+    parent = fn_call("call_a", "research")
+
+    def script(t: NestedAgentTranscripts) -> list[Any]:
+        child = nested_via(t, RESEARCHER, parent)
+        return [
+            tool_called("call_a", "research", {}),
+            child(reasoning("private thoughts")),
+            tool_output("call_a", "concise result"),
+        ]
+
+    events, ctx, _ = await run_nested(script)
+    final = tool_outputs(events, "call_a")[-1]["output"]
+    assert unwrap_subagent_output(final) == "concise result"
+    assert unwrap_subagent_output({"other": 1}) == {"other": 1}
+    assert ctx.record is not None
+    # Superseded by the final output — not stored twice.
+    assert ctx.record.tool_calls[0].preliminary_output is None
+
+
+async def test_run_error_resolves_running_sibling_cards():
+    """A failing run (e.g. a sibling raised) must not leave cards running."""
+    pa = fn_call("call_a", "research")
+    pb = fn_call("call_b", "research")
+    ctx = StreamContext(collect=True)
+    transcripts = NestedAgentTranscripts(ctx, throttle=0)
+    a = nested_via(transcripts, RESEARCHER, pa)
+    b = nested_via(transcripts, RESEARCHER, pb)
+    run = FakeRun(
+        [
+            tool_called("call_a", "research", {}),
+            tool_called("call_b", "research", {}),
+            a(text("A partial")),
+            b(text("B partial")),
+        ],
+        raise_exc=RuntimeError("model failed"),
+    )
+
+    async def work(ctx: StreamContext) -> None:
+        await consume_agent_stream(run, ctx, nested=transcripts)  # type: ignore[arg-type]
+
+    await ctx.run(work)
+    events = await collect(ctx)
+    for cid, txt in (("call_a", "A partial"), ("call_b", "B partial")):
+        outs = tool_outputs(events, cid)
+        assert outs[-1]["type"] == "tool-output-error"
+        data = [
+            e
+            for e in events
+            if e["type"] == "data-subagent-transcript"
+            and e["data"]["toolCallId"] == cid
+        ]
+        assert child_texts(data[0]["data"]) == [txt]
+    ts = types(events)
+    assert ts.index("tool-output-error") < ts.index("error")
+    assert ctx.record is not None
+    assert {tc.state for tc in ctx.record.tool_calls} == {"output-error"}
+
+
+async def test_failed_subagent_sends_transcript_as_data_part_without_wasted_flush():
+    ctx = StreamContext(collect=True)
+    transcripts = NestedAgentTranscripts(ctx, throttle=10)
+    parent = fn_call("call_a", "research")
+    child = nested_via(transcripts, RESEARCHER, parent)
+    run = FakeRun(
+        [
+            tool_called("call_a", "research", {}),
+            child(text("a")),
+            child(text("b")),  # throttled: still dirty at failure
+            tool_output("call_a", SDK_DEFAULT_TOOL_ERROR),
+        ]
+    )
+
+    async def work(ctx: StreamContext) -> None:
+        await consume_agent_stream(run, ctx, nested=transcripts)  # type: ignore[arg-type]
+
+    await ctx.run(work)
+    events = await collect(ctx)
+    outs = tool_outputs(events, "call_a")
+    # No preliminary right before the error: the client would discard it.
+    assert [(o["type"], o.get("preliminary")) for o in outs] == [
+        ("tool-output-available", True),
+        ("tool-output-error", None),
+    ]
+    data = [e for e in events if e["type"] == "data-subagent-transcript"]
+    assert child_texts(data[0]["data"]) == ["ab"]
+    assert ctx.record is not None
+    tc = ctx.record.tool_calls[0]
+    # Finalized states in the record, even though nothing was re-published.
+    assert child_texts(tc.preliminary_output) == ["ab"]
+    assert tc.preliminary_output["message"]["parts"][1]["state"] == "done"
+
+
+async def test_transcripts_reusable_across_sequential_runs():
+    ctx = StreamContext(collect=True)
+    transcripts = NestedAgentTranscripts(ctx, throttle=0)
+
+    def script(call_id: str, txt: str) -> FakeRun:
+        child = nested_via(transcripts, RESEARCHER, fn_call(call_id, "research"))
+        return FakeRun(
+            [
+                tool_called(call_id, "research", {}),
+                child(text(txt)),
+                tool_output(call_id, "ok"),
+            ]
+        )
+
+    async def work(ctx: StreamContext) -> None:
+        await consume_agent_stream(script("call_1", "one"), ctx, nested=transcripts)  # type: ignore[arg-type]
+        await consume_agent_stream(script("call_2", "two"), ctx, nested=transcripts)  # type: ignore[arg-type]
+
+    await ctx.run(work)
+    events = await collect(ctx)
+    final = tool_outputs(events, "call_2")[-1]["output"]
+    assert final["kind"] == "subagent"
+    assert child_texts(final) == ["two"]
+
+
+async def test_throttle_timer_does_not_publish_after_callback_error():
+    def boom(item: Any) -> str | None:
+        raise ValueError("detector exploded")
+
+    ctx = StreamContext()
+    transcripts = NestedAgentTranscripts(ctx, throttle=0.05, detect_tool_error=boom)
+    parent = fn_call("call_a", "research")
+    child = nested_via(transcripts, RESEARCHER, parent)
+
+    async def pause() -> None:
+        await asyncio.sleep(0.1)
+
+    run = FakeRun(
+        [
+            tool_called("call_a", "research", {}),
+            child(tool_called("in_1", "search", {}, RESEARCHER)),  # published
+            child(text("a")),  # throttled: schedules the trailing-edge timer
+            child(text("bc")),
+            child(tool_output("in_1", "hits", RESEARCHER)),  # raises
+            pause,
+            tool_output("call_a", "ok"),
+        ]
+    )
+
+    async def work(ctx: StreamContext) -> None:
+        await consume_agent_stream(run, ctx, nested=transcripts)  # type: ignore[arg-type]
+
+    await ctx.run(work)
+    events = await collect(ctx)
+    prelim = [o for o in tool_outputs(events, "call_a") if o.get("preliminary")]
+    # The pending timer must not publish the half-applied snapshot.
+    assert [child_texts(o["output"]) for o in prelim] == [[]]
+
+
+async def test_fake_parent_call_id_is_not_routed():
+    """Id-less calls all share ``__fake_id__`` and would merge transcripts."""
+    fake = "__fake_id__"
+
+    def script(t: NestedAgentTranscripts) -> list[Any]:
+        a = nested_via(t, RESEARCHER, fn_call(fake, "research"))
+        return [
+            tool_called(fake, "research", {}),
+            a(text("A")),
+            a(text("B")),
+            tool_output(fake, "plain"),
+        ]
+
+    events, _, _ = await run_nested(script)
+    assert [
+        (o["output"], o.get("preliminary")) for o in tool_outputs(events, fake)
+    ] == [("plain", None)]
+
+
+async def test_reused_call_id_gets_a_fresh_transcript():
+    parent = fn_call("call_a", "research")
+
+    def script(t: NestedAgentTranscripts) -> list[Any]:
+        child = nested_via(t, RESEARCHER, parent)
+        return [
+            tool_called("call_a", "research", {}),
+            child(text("first")),
+            tool_output("call_a", "1"),
+            tool_called("call_a", "research", {}),
+            child(text("second")),
+            tool_output("call_a", "2"),
+        ]
+
+    events, ctx, _ = await run_nested(script)
+    assert ctx.record is not None
+    assert [c.output["result"] for c in ctx.record.tool_calls] == ["1", "2"]
+    finals = [o for o in tool_outputs(events, "call_a") if o.get("preliminary") is None]
+    assert [(child_texts(o["output"]), o["output"]["result"]) for o in finals] == [
+        (["first"], "1"),
+        (["second"], "2"),
+    ]
+
+
+async def test_final_snapshot_owns_mutable_results_and_ignores_duplicate_outputs():
+    result = {"values": [1]}
+
+    async def mutate() -> None:
+        result["values"].append(2)
+
+    def script(t: NestedAgentTranscripts) -> list[Any]:
+        child = nested_via(t, RESEARCHER, fn_call("c", "research"))
+        return [
+            tool_called("c", "research", {}),
+            child(tool_called("inner", "fetch", {})),
+            child(tool_output("inner", result)),
+            tool_output("c", result),
+            mutate,
+            tool_output("c", "duplicate"),
+        ]
+
+    events, ctx, _ = await run_nested(script)
+    assert ctx.record is not None
+    final = ctx.record.tool_calls[0].output
+    assert final["result"] == {"values": [1]}
+    assert final["message"]["parts"][-1]["output"] == {"values": [1]}
+    assert [
+        e["output"] for e in tool_outputs(events, "c") if not e.get("preliminary")
+    ] == [final]
+
+
+async def test_error_in_unmatched_child_run_does_not_fail_request(caplog):
+    """Errors from runs whose parent card never appeared are only logged."""
+
+    def boom(item: Any) -> str | None:
+        raise ValueError("detector exploded")
+
+    stray = fn_call("call_grandchild", "search")
+
+    def script(t: NestedAgentTranscripts) -> list[Any]:
+        child = nested_via(t, RESEARCHER, stray)
+        return [
+            child(tool_called("in_1", "search", {}, RESEARCHER)),
+            child(tool_output("in_1", "hits", RESEARCHER)),
+            text("final"),
+        ]
+
+    ctx = StreamContext()
+    transcripts = NestedAgentTranscripts(ctx, throttle=0, detect_tool_error=boom)
+    run = FakeRun(script(transcripts))
+
+    async def work(ctx: StreamContext) -> None:
+        await consume_agent_stream(run, ctx, nested=transcripts)  # type: ignore[arg-type]
+
+    await ctx.run(work)
+    events = await collect(ctx)
+    assert "error" not in types(events)
+    assert transcripts._runs == {}
+    assert "Discarding nested transcript error" in caplog.text
+
+
+def reasoning_part(delta: str, summary_index: int, item_id: str = "rs_1") -> Any:
+    return RawResponsesStreamEvent(
+        data=ResponseReasoningSummaryTextDeltaEvent(
+            delta=delta,
+            item_id=item_id,
+            output_index=0,
+            sequence_number=0,
+            summary_index=summary_index,
+            type="response.reasoning_summary_text.delta",
+        )
+    )
+
+
+async def test_streamed_reasoning_summary_parts_are_separated():
+    parent = fn_call("call_a", "research")
+
+    def script(t: NestedAgentTranscripts) -> list[Any]:
+        child = nested_via(t, RESEARCHER, parent)
+        return [
+            tool_called("call_a", "research", {}),
+            child(reasoning_part("**Plan** ", 0)),
+            child(reasoning_part("search", 0)),
+            child(reasoning_part("**Next** verify", 1)),
+            tool_output("call_a", "ok"),
+        ]
+
+    events, _, _ = await run_nested(script)
+    parts = tool_outputs(events, "call_a")[-1]["output"]["message"]["parts"]
+    assert [p["text"] for p in parts if p["type"] == "reasoning"] == [
+        "**Plan** search\n\n**Next** verify"
+    ]
+
+
+async def test_parent_streamed_reasoning_summary_parts_are_separated():
+    events, _ = await run_agent(
+        FakeRun(
+            [
+                reasoning_part("**Plan** ", 0),
+                reasoning_part("search", 0),
+                reasoning_part("**Next** verify", 1),
+            ]
+        )
+    )
+    deltas = "".join(e["delta"] for e in events if e["type"] == "reasoning-delta")
+    assert deltas == "**Plan** search\n\n**Next** verify"
+
+
+async def test_events_that_change_nothing_publish_nothing():
+    parent = fn_call("call_a", "research")
+
+    def script(t: NestedAgentTranscripts) -> list[Any]:
+        child = nested_via(t, RESEARCHER, parent)
+        return [
+            tool_called("call_a", "research", {}),
+            child(text("x")),
+            child(reasoning("hidden")),  # include_reasoning=False
+            child(reasoning_done("rs_1", "hidden")),
+            child(reasoning_item("rs_1", "hidden", RESEARCHER)),
+            child(tool_output("unknown", "?", RESEARCHER)),
+            child(message("", RESEARCHER)),
+            tool_output("call_a", "ok"),
+        ]
+
+    events, _, _ = await run_nested(script, include_reasoning=False)
+    prelim = [o for o in tool_outputs(events, "call_a") if o.get("preliminary")]
+    assert [child_texts(o["output"]) for o in prelim] == [["x"]]
+
+
+async def test_context_does_not_copy_the_adapter_snapshot_again(monkeypatch):
+    """The typed message dump already returns a private copy."""
+    import ai_sdk_stream_python.context as context_mod
+
+    calls = 0
+
+    def counting(value: Any, *args: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        return value
+
+    monkeypatch.setattr(context_mod, "copy", SimpleNamespace(deepcopy=counting))
+    parent = fn_call("call_a", "research")
+
+    def script(t: NestedAgentTranscripts) -> list[Any]:
+        child = nested_via(t, RESEARCHER, parent)
+        return [
+            tool_called("call_a", "research", {}),
+            child(text("x")),
+            child(text("y")),
+            tool_output("call_a", "ok"),
+        ]
+
+    events, _, _ = await run_nested(script)
+    assert len([o for o in tool_outputs(events, "call_a") if o.get("preliminary")]) == 2
+    assert calls == 0
+
+
+# ---------------------------------------------------------------------------
+# End-to-end with the real SDK Runner and a scripted (network-free) model
+# ---------------------------------------------------------------------------
+
+FIXTURE = Path(__file__).parent / "fixtures" / "nested_agent_transcript.sse"
+
+
+def _response(output: list[Any]) -> Response:
+    return Response(
+        id="resp",
+        created_at=0,
+        model="scripted",
+        object="response",
+        output=output,
+        parallel_tool_calls=True,
+        tool_choice="auto",
+        tools=[],
+    )
+
+
+def _out_message(text_: str) -> ResponseOutputMessage:
+    return ResponseOutputMessage(
+        id="msg_1",
+        role="assistant",
+        status="completed",
+        type="message",
+        content=[ResponseOutputText(annotations=[], text=text_, type="output_text")],
+    )
+
+
+class ScriptedModel(Model):
+    """Streams ``turn(input) -> (text deltas, output items)``; item ids repeat."""
+
+    def __init__(self, turn: Any) -> None:
+        self.turn = turn
+        self.inputs: list[Any] = []
+
+    async def get_response(self, *args: Any, **kwargs: Any) -> Any:
+        raise NotImplementedError
+
+    async def stream_response(  # type: ignore[override]
+        self, system_instructions: Any, input: Any, *args: Any, **kwargs: Any
+    ) -> AsyncIterator[Any]:
+        self.inputs.append(input)
+        deltas, items = self.turn(input)
+        yield ResponseCreatedEvent(
+            response=_response([]), sequence_number=0, type="response.created"
+        )
+        for delta in deltas:
+            yield ResponseTextDeltaEvent(
+                content_index=0,
+                delta=delta,
+                item_id="msg_1",
+                logprobs=[],
+                output_index=0,
+                sequence_number=0,
+                type="response.output_text.delta",
+            )
+        yield ResponseCompletedEvent(
+            response=_response(items), sequence_number=0, type="response.completed"
+        )
+
+
+def _child_turn(input: Any) -> tuple[list[str], list[Any]]:
+    tag = "A" if "alpha" in str(input) else "B"
+    return [f"{tag}-one ", f"{tag}-two"], [_out_message(f"{tag}-one {tag}-two")]
+
+
+def _parent_turn(input: Any) -> tuple[list[str], list[Any]]:
+    if any(
+        isinstance(i, dict) and i.get("type") == "function_call_output" for i in input
+    ):
+        return ["done"], [_out_message("done")]
+    return [], [
+        fn_call("call_a", "research", {"input": "alpha"}),
+        fn_call("call_b", "research", {"input": "beta"}),
+    ]
+
+
+def _normalize(lines: list[str]) -> list[str]:
+    """Replace random text-part ids so the stream is reproducible."""
+    ids: dict[str, str] = {}
+    out = []
+    for line in lines:
+        body = line.strip().removeprefix("data: ")
+        if body != "[DONE]":
+            chunk = json.loads(body)
+            if chunk["type"].startswith("text-"):
+                chunk["id"] = ids.setdefault(chunk["id"], f"text-{len(ids)}")
+            body = json.dumps(chunk, separators=(",", ":"))
+        out.append(f"data: {body}")
+    return out
+
+
+async def test_real_runner_parallel_subagents_end_to_end():
+    ctx = StreamContext(message_id="msg_fixture", collect=True)
+    transcripts = NestedAgentTranscripts(ctx, throttle=0)
+    child = Agent(name="Researcher", model=ScriptedModel(_child_turn))
+    parent_model = ScriptedModel(_parent_turn)
+    parent = Agent(
+        name="Main",
+        model=parent_model,
+        tools=[
+            child.as_tool(
+                tool_name="research",
+                tool_description="Research a topic",
+                on_stream=transcripts.on_stream,
+            )
+        ],
+    )
+
+    async def work(ctx: StreamContext) -> None:
+        result = Runner.run_streamed(
+            parent, "go", run_config=RunConfig(tracing_disabled=True)
+        )
+        await consume_agent_stream(result, ctx, nested=transcripts)
+
+    await ctx.run(work)
+    lines = [line async for line in ctx.stream()]
+    events = [json.loads(line.removeprefix("data: ")) for line in lines[:-1]]
+    for call_id, tag in (("call_a", "A"), ("call_b", "B")):
+        outs = tool_outputs(events, call_id)
+        assert [o.get("preliminary") for o in outs][-1] is None
+        assert all(o.get("preliminary") for o in outs[:-1])
+        assert len(outs) > 1  # visible before the child returned
+        assert child_texts(outs[0]["output"]) == [f"{tag}-one "]
+        assert child_texts(outs[-1]["output"]) == [f"{tag}-one {tag}-two"]
+        assert outs[-1]["output"]["result"] == f"{tag}-one {tag}-two"
+
+    # The parent model got the concise SDK result, not the UI transcript.
+    tool_results = {
+        i["call_id"]: i["output"]
+        for i in parent_model.inputs[-1]
+        if isinstance(i, dict) and i.get("type") == "function_call_output"
+    }
+    assert tool_results == {"call_a": "A-one A-two", "call_b": "B-one B-two"}
+    assert [e["delta"] for e in events if e["type"] == "text-delta"] == ["done"]
+    assert types(events).count("finish") == 1
+    assert lines[-1] == "data: [DONE]\n\n"
+
+    # Protocol fixture for AI SDK v6 (replay: fixtures/verify_nested_fixture.mjs).
+    normalized = "\n\n".join(_normalize(lines)) + "\n\n"
+    if os.environ.get("UPDATE_FIXTURES"):
+        FIXTURE.write_text(normalized)
+
+    # SDK versions schedule sibling callbacks differently. Compare the order
+    # within each card and the outer lifecycle independently.
+    def by_call(sse: str) -> dict[str | None, list[str]]:
+        streams: dict[str | None, list[str]] = {}
+        for frame in sse.strip().split("\n\n"):
+            body = frame.removeprefix("data: ")
+            key = None if body == "[DONE]" else json.loads(body).get("toolCallId")
+            streams.setdefault(key, []).append(frame)
+        return streams
+
+    assert by_call(normalized) == by_call(FIXTURE.read_text())
+
+
+FAILURE_FIXTURE = Path(__file__).parent / "fixtures" / "nested_agent_failure.sse"
+
+
+async def test_failed_and_interrupted_subagents_fixture():
+    """Protocol fixture for the failure path (replay: verify_nested_failure_fixture.mjs).
+
+    ``call_b`` fails outright; the run then raises while ``call_a`` is still
+    running.  Both cards must be resolved and keep their transcripts.
+    """
+    ctx = StreamContext(message_id="msg_fixture")
+    t = NestedAgentTranscripts(ctx, throttle=0)
+    a = nested_via(t, RESEARCHER, fn_call("call_a", "research"))
+    b = nested_via(t, RESEARCHER, fn_call("call_b", "research"))
+    run = FakeRun(
+        [
+            tool_called("call_a", "research", {}),
+            tool_called("call_b", "research", {}),
+            a(text("A partial")),
+            b(text("B partial")),
+            tool_output("call_b", SDK_DEFAULT_TOOL_ERROR),
+        ],
+        raise_exc=RuntimeError("model failed"),
+    )
+
+    async def work(ctx: StreamContext) -> None:
+        await consume_agent_stream(run, ctx, nested=t)  # type: ignore[arg-type]
+
+    await ctx.run(work)
+    lines = [raw async for raw in ctx.stream()]
+    normalized = "\n\n".join(_normalize(lines)) + "\n\n"
+    if os.environ.get("UPDATE_FIXTURES"):
+        FAILURE_FIXTURE.write_text(normalized)
+    assert normalized == FAILURE_FIXTURE.read_text()
+
+
+# ---------------------------------------------------------------------------
+# Tool cards open while the tool runs
+#
+# The SDK queues ``tool_called`` only after the step's tools have returned, so
+# the raw ``function_call`` item — emitted while the model's turn is still
+# streaming — is what opens the card in time.
+# ---------------------------------------------------------------------------
+
+
+async def test_the_card_opens_from_the_raw_item_not_the_finished_call():
+    run = FakeRun(
+        [
+            fn_call_done("call_a", "search", {"q": "x"}),
+            tool_called("call_a", "search", {"q": "x"}),
+            tool_output("call_a", "hits"),
+        ]
+    )
+
+    events, ctx = await run_agent(run)
+
+    # One card, opened once, resolved once.
+    assert [e for e in events if e["type"] == "tool-input-start"] == [
+        {"type": "tool-input-start", "toolCallId": "call_a", "toolName": "search"}
+    ]
+    assert [e["output"] for e in events if e["type"] == "tool-output-available"] == [
+        "hits"
+    ]
+    assert ctx.record is not None
+    assert len(ctx.record.tool_calls) == 1
+    assert ctx.record.tool_calls[0].input == {"q": "x"}
+
+
+async def test_a_call_with_no_raw_item_still_opens_from_tool_called():
+    """Not every provider path emits the raw item; the run item is the fallback."""
+    run = FakeRun(
+        [tool_called("call_a", "search", {"q": "x"}), tool_output("call_a", "hits")]
+    )
+
+    events, _ = await run_agent(run)
+
+    assert [e["type"] for e in events if e.get("toolCallId") == "call_a"] == [
+        "tool-input-start",
+        "tool-input-available",
+        "tool-output-available",
+    ]
+
+
+async def test_the_card_reaches_the_client_before_the_tool_returns():
+    """The whole point: the card is on the wire while the tool is still working."""
+    ctx = StreamContext()
+    stream = ctx.stream()
+    seen: list[str] = []
+
+    async def while_the_tool_runs() -> None:
+        for _ in range(4):
+            frame = await asyncio.wait_for(anext(stream), 1)
+            seen.append(json.loads(frame.strip().removeprefix("data: "))["type"])
+
+    run = FakeRun(
+        [
+            fn_call_done("call_a", "slow", {}),
+            while_the_tool_runs,
+            tool_called("call_a", "slow", {}),
+            tool_output("call_a", "done"),
+        ]
+    )
+    await consume_agent_stream(run, ctx)  # type: ignore[arg-type]
+    await ctx.finish()
+
+    assert seen == ["start", "start-step", "tool-input-start", "tool-input-available"]
+
+
+async def test_a_hosted_tools_raw_item_does_not_open_a_card_of_its_own():
+    """Hosted calls carry their own result; opening one early would never resolve."""
+    web = ResponseFunctionWebSearch(
+        id="ws_1",
+        action=ActionSearch(type="search", query="news"),
+        status="completed",
+        type="web_search_call",
+    )
+    raw = RawResponsesStreamEvent(
+        data=ResponseOutputItemDoneEvent(
+            item=web,
+            output_index=0,
+            sequence_number=0,
+            type="response.output_item.done",
+        )
+    )
+    run = FakeRun(
+        [
+            raw,
+            RunItemStreamEvent(
+                name="tool_called", item=ToolCallItem(agent=MAIN, raw_item=web)
+            ),
+        ]
+    )
+
+    events, _ = await run_agent(run)
+
+    assert [e["type"] for e in events if e.get("toolCallId") == "ws_1"] == [
+        "tool-input-start",
+        "tool-input-available",
+        "tool-output-available",
+    ]
+
+
+async def test_the_sub_agent_transcript_streams_before_its_call_returns():
+    """A sub-agent's work reaches its card while it works, in the SDK's real order."""
+    parent = fn_call("call_a", "research", {"q": "x"})
+    ctx = StreamContext(collect=True)
+    transcripts = NestedAgentTranscripts(ctx, throttle=0)
+    child = nested_via(transcripts, RESEARCHER, parent)
+    run = FakeRun(
+        [
+            fn_call_done("call_a", "research", {"q": "x"}),
+            child(text("half ")),
+            child(text("an answer")),
+            tool_called("call_a", "research", {"q": "x"}),
+            tool_output("call_a", "concise result"),
+        ]
+    )
+
+    async def work(ctx: StreamContext) -> None:
+        await consume_agent_stream(run, ctx, nested=transcripts)  # type: ignore[arg-type]
+
+    await ctx.run(work)
+    events = await collect(ctx)
+
+    outs = tool_outputs(events, "call_a")
+    # Published as the sub-agent wrote, not coalesced into the final result.
+    assert [(child_texts(o["output"]), o.get("preliminary")) for o in outs] == [
+        (["half "], True),
+        (["half an answer"], True),
+        (["half an answer"], None),
+    ]
+    assert unwrap_subagent_output(outs[-1]["output"]) == "concise result"

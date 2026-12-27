@@ -50,6 +50,7 @@ Usage example (FastAPI)::
 from __future__ import annotations
 
 import asyncio
+import copy
 import inspect
 import logging
 import uuid
@@ -170,6 +171,9 @@ class StreamContext(Generic[_InfoT]):
         self._text_id: str | None = None
         self._reasoning_id: str | None = None
         self._finished: bool = False
+        # Tool calls whose part exists and has no final output / error yet.
+        self._open_tool_calls: dict[str, ToolCallRecord | None] = {}
+        self._disconnect_tasks: set[asyncio.Task[Any]] = set()
 
         # Collection — auto-enabled when on_finish is provided
         self._collect: bool = collect or on_finish is not None
@@ -417,10 +421,7 @@ class StreamContext(Generic[_InfoT]):
                 toolCallId=tcid, toolName=tool_name, input=tool_input
             )
         )
-        if self._should_collect(collect) and self._record is not None:
-            self._record.tool_calls.append(
-                ToolCallRecord(tool_call_id=tcid, tool_name=tool_name, input=tool_input)
-            )
+        self._track_tool_call(tcid, tool_name, tool_input, collect)
         return ToolCallHandle(toolCallId=tcid, toolName=tool_name)
 
     async def start_tool_input(
@@ -447,11 +448,22 @@ class StreamContext(Generic[_InfoT]):
             await self._ensure_reasoning_closed()
         tcid = tool_call_id or str(uuid.uuid4())
         self._queue.put_nowait(ToolInputStartEvent(toolCallId=tcid, toolName=tool_name))
-        if self._should_collect(collect) and self._record is not None:
-            self._record.tool_calls.append(
-                ToolCallRecord(tool_call_id=tcid, tool_name=tool_name, input={})
-            )
+        self._track_tool_call(tcid, tool_name, None, collect)
         return ToolCallHandle(toolCallId=tcid, toolName=tool_name)
+
+    def _track_tool_call(
+        self, call_id: str, name: str, args: dict[str, Any] | None, collect: bool | None
+    ) -> None:
+        record = None
+        if self._should_collect(collect) and self._record is not None:
+            record = ToolCallRecord(
+                tool_call_id=call_id,
+                tool_name=name,
+                input={} if args is None else args,
+                state="input-streaming" if args is None else "input-available",
+            )
+            self._record.tool_calls.append(record)
+        self._open_tool_calls[call_id] = record
 
     async def stream_tool_input_delta(
         self, tool_call_id: str, input_text_delta: str
@@ -475,11 +487,11 @@ class StreamContext(Generic[_InfoT]):
         Updates the collected :class:`~collect.ToolCallRecord` with the
         final *input* if collection is enabled.
         """
-        if self._record is not None:
-            for tc in self._record.tool_calls:
-                if tc.tool_call_id == tool_call_id:
-                    tc.input = input
-                    break
+        tc = self._open_tool_calls.get(tool_call_id)
+        if tc is not None:
+            tc.input = input
+            if tc.state == "input-streaming":
+                tc.state = "input-available"
         self.write_event_to_stream(
             ToolInputAvailableEvent(
                 toolCallId=tool_call_id, toolName=tool_name, input=input
@@ -487,26 +499,81 @@ class StreamContext(Generic[_InfoT]):
         )
 
     async def complete_tool_call(self, tool_call_id: str, output: Any) -> None:
-        """Emit ``tool-output-available`` with the tool result."""
-        if self._record is not None:
-            for tc in self._record.tool_calls:
-                if tc.tool_call_id == tool_call_id:
-                    tc.output = output
-                    break
+        """
+        Emit the final ``tool-output-available`` with the tool result.
+
+        When collecting, any earlier preliminary snapshot is dropped from the
+        record: the final output supersedes it.
+        """
         self.write_event_to_stream(
             ToolOutputAvailableEvent(toolCallId=tool_call_id, output=output)
         )
+        tc = self._open_tool_calls.pop(tool_call_id, None)
+        if tc is not None:
+            tc.output = output
+            tc.state = "output-available"
+            tc.preliminary_output = None
+
+    async def write_preliminary_tool_output(
+        self, tool_call_id: str, output: Any
+    ) -> None:
+        """
+        Emit an intermediate ``tool-output-available`` (``preliminary: true``).
+
+        Use this to stream progress of a long-running tool — e.g. a
+        sub-agent's transcript — into its tool part.  The AI SDK *replaces*
+        the part's ``output`` with each chunk, so every call must pass the
+        complete, accumulated snapshot rather than a delta.  The part stays
+        "running" until :meth:`complete_tool_call` (or :meth:`fail_tool_call`)
+        sends the final result.
+
+        The tool part must already exist (``begin_tool_call`` /
+        ``start_tool_input``) and must not be resolved yet: calling this
+        before the part is started or after ``complete_tool_call`` /
+        ``fail_tool_call`` raises ``RuntimeError`` (the AI SDK client would
+        otherwise throw, or overwrite the final result).  When collecting, the
+        snapshot is deep-copied into ``ToolCallRecord.preliminary_output``;
+        ``output`` and ``state`` are left untouched so a partial result is
+        never recorded as a success.
+
+        The snapshot is copied before queuing so the caller may keep updating it.
+        """
+        self._write_preliminary_tool_output(tool_call_id, copy.deepcopy(output))
+
+    def _write_preliminary_tool_output(self, tool_call_id: str, output: Any) -> None:
+        # Sync core for timer callbacks; callers supply a private snapshot.
+        if tool_call_id not in self._open_tool_calls:
+            raise RuntimeError(
+                f"No open tool call {tool_call_id!r}: preliminary outputs must "
+                "come after begin_tool_call / start_tool_input and before "
+                "complete_tool_call / fail_tool_call"
+            )
+        self.write_event_to_stream(
+            ToolOutputAvailableEvent(
+                toolCallId=tool_call_id, output=output, preliminary=True
+            )
+        )
+        tc = self._open_tool_calls.get(tool_call_id)
+        if tc is not None:
+            tc.preliminary_output = output
 
     async def fail_tool_call(self, tool_call_id: str, error: str) -> None:
         """Emit ``tool-output-error`` when a tool call fails."""
-        if self._record is not None:
-            for tc in self._record.tool_calls:
-                if tc.tool_call_id == tool_call_id:
-                    tc.error = error
-                    break
+        self._fail_tool_call(tool_call_id, error)
+
+    def _fail_tool_call(
+        self, tool_call_id: str, error: str, *, partial: Any = None
+    ) -> None:
+        # Sync core of fail_tool_call (usable from sync cleanup paths).
         self.write_event_to_stream(
-            ToolOutputErrorEvent(toolCallId=tool_call_id, error=error)
+            ToolOutputErrorEvent(toolCallId=tool_call_id, errorText=error)
         )
+        tc = self._open_tool_calls.pop(tool_call_id, None)
+        if tc is not None:
+            tc.error = error
+            tc.state = "output-error"
+            if partial is not None:
+                tc.preliminary_output = partial
 
     async def write_data(
         self,
@@ -695,6 +762,13 @@ class StreamContext(Generic[_InfoT]):
         self._finished = True
         self._queue.put_nowait(AbortEvent(reason=reason))
         self._queue.put_nowait(None)
+        self._cancel_disconnected_tasks()
+
+    def _cancel_disconnected_tasks(self) -> None:
+        # An adapter may be blocked waiting for the next provider event.
+        for task in self._disconnect_tasks:
+            if task is not asyncio.current_task():
+                task.cancel()
 
     async def error(self, error_text: str) -> None:
         """
@@ -771,12 +845,16 @@ class StreamContext(Generic[_InfoT]):
         The generator runs until ``finish()`` (or ``abort()``) is called by
         the background task.
         """
-        while True:
-            ev = await self._queue.get()
-            if ev is None:
-                yield "data: [DONE]\n\n"
-                return
-            yield ev.encode()
+        try:
+            while True:
+                ev = await self._queue.get()
+                if ev is None:
+                    yield "data: [DONE]\n\n"
+                    return
+                yield ev.encode()
+        finally:
+            if not self._finished:
+                self._cancel_disconnected_tasks()
 
 
 __all__ = ["StreamContext", "ToolCallHandle", "OnFinishCallback"]
