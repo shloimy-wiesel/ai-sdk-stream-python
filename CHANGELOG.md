@@ -1,6 +1,33 @@
 # CHANGELOG
 
 
+## v1.0.0 (2026-12-27)
+
+### Features
+
+- **contrib**: Stream OpenAI Agents runs and nested tool transcripts
+  ([#80](https://github.com/shloimy-wiesel/ai-sdk-stream-python/pull/80),
+  [`57b5854`](https://github.com/shloimy-wiesel/ai-sdk-stream-python/commit/57b5854e2980357c85135c8befdc0ff58912199f))
+
+Add the optional OpenAI Agents SDK adapter (`ai-sdk-stream-python[agents]`) with live sub-agent
+  transcripts, approvals within and across requests, and concurrent runs on one StreamContext. Add
+  preliminary tool outputs, `ctx.response()`, and the `testing` helpers for canned streams.
+
+Closes #67 Closes #76
+
+BREAKING CHANGE: `tool-output-error` events emit `errorText` instead of `error`, as AI SDK v6
+  requires. Tool results need an open tool call, and a reused tool call ID gets a new generated ID;
+  use the ID on the returned handle.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+### Breaking Changes
+
+- **contrib**: `tool-output-error` events emit `errorText` instead of `error`, as AI SDK v6
+  requires. Tool results need an open tool call, and a reused tool call ID gets a new generated ID;
+  use the ID on the returned handle.
+
+
 ## v0.4.1 (2026-08-25)
 
 ### Bug Fixes
