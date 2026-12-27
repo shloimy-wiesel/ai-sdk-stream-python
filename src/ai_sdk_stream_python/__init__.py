@@ -40,8 +40,12 @@ Quickstart::
 
 from .collect import DataPartRecord as DataPartRecord
 from .collect import FileRecord as FileRecord
+from .collect import PartRecord as PartRecord
+from .collect import ReasoningPartRecord as ReasoningPartRecord
 from .collect import SourceRecord as SourceRecord
+from .collect import StepStartRecord as StepStartRecord
 from .collect import StreamRecord as StreamRecord
+from .collect import TextPartRecord as TextPartRecord
 from .collect import ToolCallRecord as ToolCallRecord
 from .context import OnFinishCallback, StreamContext, ToolCallHandle
 from .events import (
@@ -95,6 +99,10 @@ __all__ = [
     "SourceRecord",
     "FileRecord",
     "DataPartRecord",
+    "TextPartRecord",
+    "ReasoningPartRecord",
+    "StepStartRecord",
+    "PartRecord",
     # Base / union
     "BaseEvent",
     "UIMessageStreamEvent",

@@ -12,6 +12,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
+from pydantic_core import to_jsonable_python
+
 from .types import ToolUIPartState
 
 #: Lifecycle state of a collected tool call (the AI SDK ``ToolUIPart`` states).
@@ -73,6 +75,65 @@ class DataPartRecord:
 
 
 @dataclass
+class TextPartRecord:
+    """One text part: the deltas between its ``text-start`` and ``text-end``."""
+
+    text: str = ""
+
+
+@dataclass
+class ReasoningPartRecord:
+    """One reasoning part: the deltas between its start and end events."""
+
+    text: str = ""
+
+
+@dataclass
+class StepStartRecord:
+    """The start of a step (the AI SDK ``step-start`` part)."""
+
+
+#: One entry of :attr:`StreamRecord.parts`.
+PartRecord = (
+    StepStartRecord
+    | TextPartRecord
+    | ReasoningPartRecord
+    | ToolCallRecord
+    | SourceRecord
+    | FileRecord
+    | DataPartRecord
+)
+
+
+def _ui_part(part: PartRecord) -> dict[str, Any]:
+    if isinstance(part, StepStartRecord):
+        return {"type": "step-start"}
+    if isinstance(part, TextPartRecord):
+        return {"type": "text", "text": part.text, "state": "done"}
+    if isinstance(part, ReasoningPartRecord):
+        return {"type": "reasoning", "text": part.text, "state": "done"}
+    if isinstance(part, FileRecord):
+        return {"type": "file", "mediaType": part.media_type, "url": part.url}
+    if isinstance(part, SourceRecord):
+        source = {"type": "source-url", "sourceId": part.source_id, "url": part.url}
+        return source if part.title is None else {**source, "title": part.title}
+    if isinstance(part, DataPartRecord):
+        data = {"type": f"data-{part.name}", "data": part.data}
+        return data if part.id is None else {**data, "id": part.id}
+    tool: dict[str, Any] = {
+        "type": f"tool-{part.tool_name}",
+        "toolCallId": part.tool_call_id,
+        "state": part.state,
+        "input": part.input,
+    }
+    if part.state == "output-available":
+        tool["output"] = part.output
+    elif part.state == "output-error":
+        tool["errorText"] = part.error
+    return tool
+
+
+@dataclass
 class StreamRecord:
     """
     Accumulated content from one assistant stream turn.
@@ -93,6 +154,12 @@ class StreamRecord:
         filled in once ``complete_tool_call`` / ``fail_tool_call`` is called.
     sources:
         All source URLs emitted via ``write_source``.
+    parts:
+        Everything collected, in the order the client shows it.  A part keeps
+        the position where it opened: a tool call's output lands on its
+        existing entry.  Tool calls, sources, files and data parts are the
+        same objects as in their own lists.  Use :meth:`to_ui_parts` to get
+        them as AI SDK message parts.
     finish_reason:
         The finish reason passed to ``finish()``.  ``None`` if the stream
         was terminated via ``abort()`` without a proper finish.
@@ -124,6 +191,7 @@ class StreamRecord:
     sources: list[SourceRecord] = field(default_factory=list)
     files: list[FileRecord] = field(default_factory=list)
     data_parts: list[DataPartRecord] = field(default_factory=list)
+    parts: list[PartRecord] = field(default_factory=list)
     finish_reason: str | None = None
     step_count: int = 0
     reasoning_tokens: int = 0
@@ -149,8 +217,33 @@ class StreamRecord:
             return (self.finished_at - self.created_at).total_seconds() * 1000
         return None
 
+    def to_ui_parts(self) -> list[dict[str, Any]]:
+        """
+        The collected parts as AI SDK v6 ``UIMessage.parts``, ready for JSON.
+
+        Save them to show the message again exactly as it was streamed.  A
+        data part written again with the same name and ``id`` replaces the
+        earlier one in place, as in the client.  Preliminary tool outputs are
+        left out: a call without a final result keeps its input state.
+        """
+        ui_parts: list[dict[str, Any]] = []
+        data_index: dict[tuple[str, str], int] = {}
+        for part in self.parts:
+            if isinstance(part, DataPartRecord) and part.id is not None:
+                key = (part.name, part.id)
+                if key in data_index:
+                    ui_parts[data_index[key]] = _ui_part(part)
+                    continue
+                data_index[key] = len(ui_parts)
+            ui_parts.append(_ui_part(part))
+        return to_jsonable_python(ui_parts)
+
     def to_dict(self) -> dict[str, Any]:
-        """Serialize to a plain dict suitable for DB persistence."""
+        """
+        Serialize to a plain dict suitable for DB persistence.
+
+        Content is grouped by kind; :meth:`to_ui_parts` keeps its order.
+        """
         return {
             "message_id": self.message_id,
             "text": self.text,
@@ -206,8 +299,12 @@ class StreamRecord:
 __all__ = [
     "DataPartRecord",
     "FileRecord",
+    "PartRecord",
+    "ReasoningPartRecord",
     "SourceRecord",
+    "StepStartRecord",
     "StreamRecord",
+    "TextPartRecord",
     "ToolCallRecord",
     "ToolCallState",
 ]

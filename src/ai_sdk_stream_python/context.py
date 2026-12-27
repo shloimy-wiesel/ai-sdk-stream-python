@@ -68,8 +68,11 @@ from ._ids import _make_id
 from .collect import (
     DataPartRecord,
     FileRecord,
+    ReasoningPartRecord,
     SourceRecord,
+    StepStartRecord,
     StreamRecord,
+    TextPartRecord,
     ToolCallRecord,
 )
 from .events import (
@@ -262,6 +265,9 @@ class StreamContext(Generic[_InfoT]):
             if (collect or on_finish is not None)
             else None
         )
+        # Recorded parts that further deltas of the open text / reasoning join.
+        self._text_part: TextPartRecord | None = None
+        self._reasoning_part: ReasoningPartRecord | None = None
         self._count: Callable[[str], int] = (
             count_func if count_func is not None else len
         )
@@ -416,17 +422,20 @@ class StreamContext(Generic[_InfoT]):
             self._step_open = True
             if self._record is not None:
                 self._record.step_count += 1
+                self._record.parts.append(StepStartRecord())
             self._queue.put_nowait(StartStepEvent())
 
     async def _ensure_text_closed(self) -> None:
         if self._text_id is not None:
             self._queue.put_nowait(TextEndEvent(id=self._text_id))
             self._text_id = None
+        self._text_part = None
 
     async def _ensure_reasoning_closed(self) -> None:
         if self._reasoning_id is not None:
             self._queue.put_nowait(ReasoningEndEvent(id=self._reasoning_id))
             self._reasoning_id = None
+        self._reasoning_part = None
 
     async def _ensure_step_closed(self) -> None:
         await self._ensure_text_closed()
@@ -466,6 +475,10 @@ class StreamContext(Generic[_InfoT]):
 
         if self._should_collect(collect) and self._record is not None and store_delta:
             self._record.text += store_delta
+            if self._text_part is None:
+                self._text_part = TextPartRecord()
+                self._record.parts.append(self._text_part)
+            self._text_part.text += store_delta
             self._record.answer_tokens += self._count(store_delta)
 
     async def write_reasoning(self, delta: str, *, collect: bool | None = None) -> None:
@@ -499,6 +512,10 @@ class StreamContext(Generic[_InfoT]):
 
         if self._should_collect(collect) and self._record is not None and store_delta:
             self._record.reasoning += store_delta
+            if self._reasoning_part is None:
+                self._reasoning_part = ReasoningPartRecord()
+                self._record.parts.append(self._reasoning_part)
+            self._reasoning_part.text += store_delta
             self._record.reasoning_tokens += self._count(store_delta)
 
     async def new_step(self) -> None:
@@ -592,6 +609,7 @@ class StreamContext(Generic[_InfoT]):
                 state="input-available" if available is not None else "input-streaming",
             )
             self._record.tool_calls.append(record)
+            self._record.parts.append(record)
         self._open_tool_calls[tcid] = record
         return ToolCallHandle(toolCallId=tcid, toolName=tool_name)
 
@@ -778,6 +796,7 @@ class StreamContext(Generic[_InfoT]):
         )
         if record and self._record is not None and not transient:
             self._record.data_parts.append(part)
+            self._record.parts.append(part)
 
     async def write_file(
         self, url: str, media_type: str, *, collect: bool | None = None
@@ -800,7 +819,9 @@ class StreamContext(Generic[_InfoT]):
         await self._ensure_text_closed()
         await self._ensure_reasoning_closed()
         if self._should_collect(collect) and self._record is not None:
-            self._record.files.append(FileRecord(url=url, media_type=media_type))
+            file = FileRecord(url=url, media_type=media_type)
+            self._record.files.append(file)
+            self._record.parts.append(file)
         self.write_event_to_stream(FileEvent(url=url, mediaType=media_type))
 
     async def write_source(
@@ -820,9 +841,9 @@ class StreamContext(Generic[_InfoT]):
         """
         await self._ensure_started()
         if self._should_collect(collect) and self._record is not None:
-            self._record.sources.append(
-                SourceRecord(source_id=source_id, url=url, title=title)
-            )
+            source = SourceRecord(source_id=source_id, url=url, title=title)
+            self._record.sources.append(source)
+            self._record.parts.append(source)
         self.write_event_to_stream(
             SourceUrlEvent(sourceId=source_id, url=url, title=title)
         )
