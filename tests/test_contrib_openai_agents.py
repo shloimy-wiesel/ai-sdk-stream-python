@@ -551,11 +551,11 @@ async def test_handoff_notes_opt_out():
     assert "reasoning-delta" not in types(events)
 
 
-async def test_mcp_events_ignored_by_default_and_hook_opt_in():
+def mcp_list_tools() -> RunItemStreamEvent:
     from agents.items import MCPListToolsItem
     from openai.types.responses.response_output_item import McpListTools
 
-    mcp = RunItemStreamEvent(
+    return RunItemStreamEvent(
         name="mcp_list_tools",
         item=MCPListToolsItem(
             agent=MAIN,
@@ -564,6 +564,10 @@ async def test_mcp_events_ignored_by_default_and_hook_opt_in():
             ),
         ),
     )
+
+
+async def test_mcp_events_ignored_by_default_and_hook_opt_in():
+    mcp = mcp_list_tools()
     events, _ = await run_agent(FakeRun([mcp, text("x")]))
     assert types(events) == [
         "start",
@@ -584,6 +588,30 @@ async def test_mcp_events_ignored_by_default_and_hook_opt_in():
     events, _ = await run_agent(FakeRun([mcp]), on_mcp_event=hook)
     assert seen == ["mcp_list_tools"]
     assert any(e["type"] == "data-mcp" for e in events)
+
+
+async def test_mcp_abort_stops_before_waiting_for_more_events():
+    ctx = StreamContext()
+    run = FakeRun([mcp_list_tools()], hang=True)
+
+    async def abort(event: Any, ctx: StreamContext) -> None:
+        await ctx.abort()
+        assert run.cancelled
+
+    async def work(ctx: StreamContext) -> None:
+        await consume_agent_stream(run, ctx, on_mcp_event=abort)  # type: ignore[arg-type]
+
+    task = await ctx.run(work)
+    await asyncio.wait_for(task, 1)
+    assert run.cancelled
+    assert types(await collect(ctx)) == ["abort"]
+
+
+async def test_provider_stopping_without_an_output_closes_the_card():
+    events, ctx = await run_agent(FakeRun([fn_call_done("unfinished", "fetch")]))
+    assert types(events)[-3:] == ["tool-output-error", "finish-step", "finish"]
+    assert ctx.record is not None
+    assert ctx.record.tool_calls[0].state == "output-error"
 
 
 async def test_usage_copied_to_record():
@@ -1894,11 +1922,12 @@ async def test_approved_tool_raising_closes_original_card():
     assert ctx.record.tool_calls[0].state == "output-error"
 
 
-@pytest.mark.parametrize("stop", ["resume", "abort", "disconnect", "cancel"])
-async def test_child_approval_preserves_active_transcript(stop: str):
+async def run_child_approval(
+    stop: str, *, flat: bool = False
+) -> tuple[list[dict], StreamContext]:
     # SDK 0.19.1 looks up pending approvals by call signature across runs.
     # Give each abandoned approval its own ID, as a provider would.
-    parent_id = f"approval_{stop}"
+    parent_id = f"approval_{'flat' if flat else 'nested'}_{stop}"
 
     @function_tool(needs_approval=True)
     def fetch() -> str:
@@ -1919,10 +1948,19 @@ async def test_child_approval_preserves_active_transcript(stop: str):
         return [], [fn_call(parent_id, "research", {"input": "alpha"})]
 
     ctx = StreamContext(collect=True)
-    nested = NestedAgentTranscripts(ctx)
+    nested = None if flat else NestedAgentTranscripts(ctx)
+    callback = (
+        nested.on_stream
+        if nested
+        else agent_tool_stream_handler(
+            ctx,
+            nested_tool_calls=True,
+            detect_tool_error=failing_detector if stop == "detector" else None,
+        )
+    )
     config = RunConfig(tracing_disabled=True)
     child = Agent(name="Researcher", model=ScriptedModel(child_turn), tools=[fetch])
-    tool = child.as_tool("research", "Research", on_stream=nested.on_stream)
+    tool = child.as_tool("research", "Research", on_stream=callback)
     parent = Agent(name="Main", model=ScriptedModel(parent_turn), tools=[tool])
     run = Runner.run_streamed(parent, "go", run_config=config)
     paused = asyncio.Event()
@@ -1930,7 +1968,7 @@ async def test_child_approval_preserves_active_transcript(stop: str):
     async def work(ctx: StreamContext) -> None:
         await consume_agent_stream(run, ctx, nested=nested)
         paused.set()
-        if stop != "resume":
+        if stop not in ("resume", "detector"):
             await asyncio.Event().wait()
         state = run.to_state()
         state.approve(run.interruptions[0])
@@ -1940,7 +1978,9 @@ async def test_child_approval_preserves_active_transcript(stop: str):
     task = await ctx.run(work)
     await asyncio.wait_for(paused.wait(), 30)
     assert len(run.interruptions) == 1
-    if stop != "resume":
+    if stop in ("resume", "detector"):
+        await task
+    else:
         assert ctx.has_open_tool_call(parent_id)
         if stop == "abort":
             await ctx.abort()
@@ -1950,18 +1990,37 @@ async def test_child_approval_preserves_active_transcript(stop: str):
             await ctx.stream().aclose()
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(task, 1)
-        events = await collect(ctx)
+    return await collect(ctx), ctx
+
+
+@pytest.mark.parametrize("stop", ["resume", "cancel", "detector"])
+async def test_flat_child_approval_resolves_both_cards(stop: str):
+    events, ctx = await run_child_approval(stop, flat=True)
+    assert ctx.record is not None
+    parent, child = ctx.record.tool_calls
+    if stop == "resume":
+        assert (parent.output, child.output) == ("after", "approved")
+    else:
+        assert types(events).count("tool-output-error") == 2
+        assert parent.state == child.state == "output-error"
+        if stop == "detector":
+            assert events[-1] == {"type": "error", "errorText": "detector exploded"}
+
+
+@pytest.mark.parametrize("stop", ["resume", "abort", "disconnect", "cancel"])
+async def test_child_approval_preserves_active_transcript(stop: str):
+    events, ctx = await run_child_approval(stop)
+    if stop != "resume":
         retained = next(
             e["data"] for e in events if e["type"] == "data-subagent-transcript"
         )
         assert child_texts(retained) == ["before"]
         assert types(events).count("tool-output-error") == 1
         return
-    await task
-    events = await collect(ctx)
     assert "tool-output-error" not in types(events)
     assert types(events).count("tool-input-start") == 1
-    final = tool_outputs(events, parent_id)[-1]["output"]
+    assert ctx.record is not None
+    final = tool_outputs(events, ctx.record.tool_calls[0].tool_call_id)[-1]["output"]
     assert child_texts(final) == ["before", "after"]
     assert final["result"] == "after"
     tools = [

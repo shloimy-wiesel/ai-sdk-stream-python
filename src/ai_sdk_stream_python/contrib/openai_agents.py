@@ -288,11 +288,47 @@ def _raw_delta(data: Any) -> _Delta | None:
 _ACTIVE_TOOLS = "_ai_sdk_openai_agents_active_tools"
 
 
-async def _active_tools(ctx: StreamContext[Any]) -> set[str]:
-    """Share outstanding wire IDs across the consumer, flat callbacks and resumes."""
+@dataclass
+class _AgentTools:
+    """Request-local tool state shared by the consumer and flat callbacks."""
+
+    pending: set[str] = field(default_factory=set)
+    flat_ids: dict[tuple[str, str], str] = field(default_factory=dict)
+    callback_error: Exception | None = None
+    unregister_pause: Callable[[], None] | None = None
+
+    def end_pause(self) -> None:
+        if self.unregister_pause is not None:
+            self.unregister_pause()
+            self.unregister_pause = None
+
+    def raise_pending(self) -> None:
+        if self.callback_error is not None:
+            raise self.callback_error
+
+    async def resolve(
+        self,
+        ctx: StreamContext[Any],
+        call_id: str,
+        item: Any,
+        detect: ToolErrorDetector,
+    ) -> None:
+        await _resolve_tool(ctx, call_id, _output_result(item, detect))
+        self.pending.discard(call_id)
+
+    def close(self, ctx: StreamContext[Any]) -> None:
+        self.end_pause()
+        for call_id in self.pending:
+            if not ctx.is_finished and ctx.has_open_tool_call(call_id):
+                ctx.fail_tool_call_nowait(call_id, "Tool run did not complete")
+        self.pending.clear()
+        self.flat_ids.clear()
+
+
+async def _active_tools(ctx: StreamContext[Any]) -> _AgentTools:
     calls = await ctx.store.get(_ACTIVE_TOOLS, None)
     if calls is None:
-        calls = set()
+        calls = _AgentTools()
         await ctx.store.set(_ACTIVE_TOOLS, calls)
     return calls
 
@@ -438,23 +474,33 @@ async def consume_agent_stream(
     detect = detect_tool_error or _default_tool_error
     streamed_reasoning: set[str] = set()
     reasoning_key: tuple[Any, ...] | None = None
-    opened_tools = await _active_tools(ctx)
+    tools = await _active_tools(ctx)
+    tools.end_pause()
     resolved: set[str] = set()
     handoff_requests: dict[str, str] = {}
     handoffs = _handoff_names(_get(result, "current_agent"))
     failed = False
 
+    def stop() -> None:
+        # A hook may abort from the consumer task itself. Cancel the provider
+        # immediately, even when it won't produce another event.
+        if not result.is_complete:
+            result.cancel()
+        if nested is not None:
+            nested.close()
+        tools.close(ctx)
+
     unregister = None
     try:
         if nested is not None:
             nested._open(ctx)
-        unregister = ctx.cancel_on_disconnect(nested.close if nested else None)
+        unregister = ctx.cancel_on_disconnect(stop)
         if ctx.is_finished or ctx.is_disconnected:
             result.cancel()
             return
         async for event in result.stream_events():
+            tools.raise_pending()
             if ctx.is_finished or ctx.is_disconnected:
-                result.cancel()
                 break
 
             if event.type == "raw_response_event":
@@ -511,7 +557,7 @@ async def consume_agent_stream(
                             _tool_input(raw),
                             tool_call_id=provider_id,
                         )
-                        opened_tools.add(handle.toolCallId)
+                        tools.pending.add(handle.toolCallId)
                         if nested is not None:
                             nested._parent_started(provider_id, raw)
 
@@ -531,7 +577,7 @@ async def consume_agent_stream(
                             resolved.add(provider_id)
                             continue
                         resolved.discard(provider_id)
-                        opened_tools.add(call_id)
+                        tools.pending.add(call_id)
                         if nested is not None:
                             nested._parent_started(provider_id, item.raw_item)
                 elif name == "tool_output":
@@ -548,10 +594,11 @@ async def consume_agent_stream(
                     # is still on this context from the interrupted run.
                     if not ctx.has_open_tool_call(call_id):
                         raise ValueError(f"Tool output without input for {call_id!r}")
-                    opened_tools.add(call_id)
+                    tools.pending.add(call_id)
                     if nested is None or not nested._finalize(item, detect):
-                        await _resolve_tool(ctx, call_id, _output_result(item, detect))
-                    opened_tools.discard(call_id)
+                        await tools.resolve(ctx, call_id, item, detect)
+                    else:
+                        tools.pending.discard(call_id)
                     resolved.add(provider_id)
                 elif name == "reasoning_item_created":
                     raw = item.raw_item
@@ -564,11 +611,11 @@ async def consume_agent_stream(
                 elif name == "handoff_occured":
                     call_id = _call_id(item.raw_item) or ""
                     handoff_requests.pop(call_id, None)
-                    if call_id in opened_tools:
+                    if call_id in tools.pending:
                         await ctx.complete_tool_call(
                             call_id, _get(item.raw_item, "output")
                         )
-                        opened_tools.remove(call_id)
+                        tools.pending.remove(call_id)
                         resolved.add(call_id)
                     if handoff_notes:
                         target = getattr(item, "target_agent", None)
@@ -576,7 +623,10 @@ async def consume_agent_stream(
                         await _write_note(ctx, f"Handing off to {target_name}")
                 elif name in _MCP_EVENTS and on_mcp_event is not None:
                     await _maybe_await(on_mcp_event(event, ctx))
+                    if ctx.is_finished or ctx.is_disconnected:
+                        break
                 # message_output_created: already streamed via text deltas.
+        tools.raise_pending()
         if handoff_notes and not ctx.is_finished:
             for name in handoff_requests.values():
                 await _write_note(ctx, f"Handoff requested: {name}")
@@ -598,20 +648,20 @@ async def consume_agent_stream(
             and bool(_get(result, "interruptions"))
         )
         if unregister is not None:
-            if paused and nested is not None:
-                nested._pause(unregister)
+            if paused:
+                tools.unregister_pause = unregister
+                if nested is not None:
+                    nested._pause(tools.end_pause)
             else:
                 unregister()
                 if nested is not None:
                     nested.close()
         if not paused:
+            tools.close(ctx)
             await ctx.store.delete(_ACTIVE_TOOLS)
-            if failed and not ctx.is_finished:
-                for call_id in opened_tools:
-                    if ctx.has_open_tool_call(call_id):
-                        await ctx.fail_tool_call(call_id, "Tool run did not complete")
 
-    await _write_usage(ctx, result)
+    if not ctx.is_finished and not ctx.is_disconnected:
+        await _write_usage(ctx, result)
 
 
 def agent_tool_stream_handler(
@@ -649,12 +699,9 @@ def agent_tool_stream_handler(
         *nested_tool_calls* is ``True``.
     """
     detect = detect_tool_error or _default_tool_error
-    # Child-local IDs are scoped by the parent. Use independent wire IDs so
-    # even a callback arriving before its parent cannot claim the parent ID.
-    scoped_ids: dict[tuple[str, str], str] = {}
 
     async def on_stream(payload: AgentToolStreamEvent) -> None:
-        if ctx.is_finished:
+        if ctx.is_finished or ctx.is_disconnected:
             return
         event = payload["event"]
         if event.type != "run_item_stream_event":
@@ -663,21 +710,26 @@ def agent_tool_stream_handler(
         name, item = event.name, event.item
         parent = _get(payload.get("tool_call"), "call_id") or ""
 
-        if name == "tool_called":
-            if nested_tool_calls:
-                local_id = _call_id(item.raw_item) or _make_id()
-                wire_id = await _begin_tool(ctx, item, _make_id())
-                if ctx.has_open_tool_call(wire_id):
-                    scoped_ids[parent, local_id] = wire_id
-                    (await _active_tools(ctx)).add(wire_id)
-            else:
-                await _write_note(ctx, f"[{agent_name}] Calling {_tool_name(item)}")
-        elif name == "tool_output":
-            if nested_tool_calls:
-                call_id = scoped_ids.pop((parent, _call_id(item.raw_item) or ""), None)
-                if call_id and ctx.has_open_tool_call(call_id):
-                    await _resolve_tool(ctx, call_id, _output_result(item, detect))
-                    (await _active_tools(ctx)).discard(call_id)
+        if nested_tool_calls and name in ("tool_called", "tool_output"):
+            tools = await _active_tools(ctx)
+            key = parent, _call_id(item.raw_item) or ""
+            try:
+                if name == "tool_called":
+                    # A child callback can precede its parent's input.
+                    wire_id = await _begin_tool(ctx, item, _make_id())
+                    if ctx.has_open_tool_call(wire_id):
+                        tools.flat_ids[key] = wire_id
+                        tools.pending.add(wire_id)
+                elif call_id := tools.flat_ids.get(key):
+                    await tools.resolve(ctx, call_id, item, detect)
+                    del tools.flat_ids[key]
+            except Exception as exc:
+                # The SDK logs and swallows callback failures. Surface the
+                # original exception to the consumer before parent success.
+                tools.callback_error = exc
+                raise
+        elif name == "tool_called":
+            await _write_note(ctx, f"[{agent_name}] Calling {_tool_name(item)}")
         elif name == "message_output_created":
             text = _message_text(item.raw_item)
             if text:
