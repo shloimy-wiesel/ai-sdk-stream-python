@@ -430,6 +430,17 @@ Notes:
   ASGI server fails to send headers before reading the first event. A plain
   `StreamingResponse(ctx.stream(), ...)` can leave cleanup to garbage collection
   in that case.
+  Producers that don't use the adapter keep running after a disconnect, so
+  `on_finish` can still save the complete response.
+- **Approvals across requests.** When a run stops for approval, finishing the
+  stream leaves its card at `input-available`. Save `result.to_state()`, and in
+  the next request pass the resumed run and a new `StreamContext` to
+  `consume_agent_stream`: it reopens the waiting cards under the same tool call
+  IDs. Pass the original `message_id` to `StreamContext` if your client continues
+  the same assistant message.
+- **Several runs.** Concurrent runs can share one `StreamContext` (and one
+  `NestedAgentTranscripts`). Each run closes only its own cards. Their text goes
+  into the same text part, and their call IDs must differ.
 - Exceptions from the run (`MaxTurnsExceeded`, guardrail tripwires) propagate, so
   `ctx.run()` turns them into an `error` event.
 
@@ -521,6 +532,8 @@ part: `id` is `"subagent_<call_id>"`, and `data` is the envelope plus
   same `StreamContext` and `NestedAgentTranscripts` before finishing the stream.
   Aborting or closing the stream preserves the partial transcript. To abandon
   the paused run while keeping the stream open, call `transcripts.close()`.
+  If a later request answers the approval, see "Approvals across requests" above;
+  the resumed transcript then starts from the resume.
 - Nested events that cannot be attributed to one call are dropped with a logged
   warning. This covers events with no originating tool call, and calls whose id
   is the SDK's shared `__fake_id__` placeholder.

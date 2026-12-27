@@ -117,6 +117,15 @@ class ToolCallHandle:
     toolName: str
 
 
+@dataclass(eq=False)
+class _Producer:
+    """A task that must stop when the stream ends without it."""
+
+    task: asyncio.Task[Any]
+    before_stop: Callable[[], None] | None
+    on_finish: Callable[[], None] | None
+
+
 class _EventStream(AsyncGenerator[str, None]):
     """Forward generator operations, including close before the first read."""
 
@@ -239,7 +248,9 @@ class StreamContext(Generic[_InfoT]):
         # Tool calls whose part exists and has no final output / error yet.
         self._open_tool_calls: dict[str, ToolCallRecord | None] = {}
         self._tool_ids: dict[str, str] = {}
-        self._disconnect_tasks: dict[asyncio.Task[Any], Callable[[], None] | None] = {}
+        self._producers: list[_Producer] = []
+        # Request-local state of contrib adapters, kept out of the user's store.
+        self._adapter_state: dict[str, Any] = {}
         self._disconnected = False
 
         # Collection — auto-enabled when on_finish is provided
@@ -878,9 +889,8 @@ class StreamContext(Generic[_InfoT]):
         if effective_callback is not None and self._record is None:
             self._record = StreamRecord(message_id=self._message_id)
         await self._ensure_started()
-        if self._disconnect_tasks:
-            # A producer may still be paused for approval when its owner exits.
-            self._stop_producers()
+        # A producer may still be paused for approval when its owner exits.
+        self._stop_producers(finishing=True)
         await self._ensure_step_closed()
         self._finished = True
         if self._record is not None:
@@ -916,45 +926,59 @@ class StreamContext(Generic[_InfoT]):
         if self._finished:
             return
         self._stop_producers()
+        self._fail_open_tool_calls()
         self._finished = True
         self._queue.put_nowait(AbortEvent(reason=reason))
         self._queue.put_nowait(None)
 
     def cancel_on_disconnect(
-        self, before_stop: Callable[[], None] | None = None
+        self,
+        before_stop: Callable[[], None] | None = None,
+        *,
+        on_finish: Callable[[], None] | None = None,
     ) -> Callable[[], None]:
         """Register the producer and its synchronous stream termination cleanup.
 
         Call the returned unregister function in the producer's finally block.
+        A producer that is idle but resumable can pass *on_finish*: a normal
+        ``finish()`` then calls it instead of cancelling the producer.
+        Producers that do not register keep running after a disconnect.
         """
         task = asyncio.current_task()
         if task is None:
             raise RuntimeError("cancel_on_disconnect requires an asyncio task")
-        self._disconnect_tasks[task] = before_stop
+        producer = _Producer(task, before_stop, on_finish)
+        self._producers.append(producer)
 
         def unregister() -> None:
-            self._disconnect_tasks.pop(task, None)
+            if producer in self._producers:
+                self._producers.remove(producer)
 
         return unregister
 
-    def _stop_producers(self) -> None:
+    def _stop_producers(self, *, finishing: bool = False) -> None:
         # A terminal event makes further writes illegal. Give adapters a
         # chance to retain their last buffered snapshot before closing cards.
-        self._cancel_disconnected_tasks()
-        for cleanup in tuple(self._disconnect_tasks.values()):
+        producers = tuple(self._producers)
+        for producer in producers:
+            if finishing and producer.on_finish is not None:
+                continue
+            # An adapter may be blocked waiting for the next provider event.
+            if producer.task is not asyncio.current_task():
+                producer.task.cancel()
+        for producer in producers:
+            cleanup = producer.before_stop
+            if finishing and producer.on_finish is not None:
+                cleanup = producer.on_finish
             if cleanup is not None:
                 try:
                     cleanup()
                 except Exception:
                     logger.exception("Producer cleanup failed")
+
+    def _fail_open_tool_calls(self) -> None:
         for call_id in list(self._open_tool_calls):
             self.fail_tool_call_nowait(call_id, "Tool run did not complete")
-
-    def _cancel_disconnected_tasks(self) -> None:
-        # An adapter may be blocked waiting for the next provider event.
-        for task in self._disconnect_tasks:
-            if task is not asyncio.current_task():
-                task.cancel()
 
     async def error(self, error_text: str) -> None:
         """
@@ -967,6 +991,7 @@ class StreamContext(Generic[_InfoT]):
             return
         await self._ensure_started()
         self._stop_producers()
+        self._fail_open_tool_calls()
         self._finished = True
         self._queue.put_nowait(ErrorEvent(errorText=error_text))
         self._queue.put_nowait(None)
@@ -1039,6 +1064,11 @@ class StreamContext(Generic[_InfoT]):
         async def _safe() -> None:
             try:
                 await coro(self)
+            except asyncio.CancelledError:
+                # Unlike a normal return, this abandons a paused approval.
+                if not self.is_finished:
+                    self._stop_producers()
+                raise
             except Exception as exc:
                 if not self.is_finished:
                     await self.error(str(exc))

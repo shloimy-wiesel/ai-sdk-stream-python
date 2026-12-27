@@ -2659,6 +2659,151 @@ async def test_completed_sibling_cannot_write_during_another_resume(transcripts:
     assert [t.tool_call_id for t in ctx.record.tool_calls] == ["a", "b"]
 
 
+# ---------------------------------------------------------------------------
+# Approvals answered by a later request, and runs sharing one context
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("mode", ["plain", "flat", "transcript"])
+async def test_approval_answered_by_a_new_request(mode: str):
+    """The paused card stays pending, and the resumed stream reopens it."""
+    waiting, finished = f"wait_{mode}", f"done_{mode}"
+
+    @function_tool(needs_approval=True)
+    def fetch() -> str:
+        return "approved"
+
+    @function_tool
+    def quick() -> str:
+        return "quick"
+
+    def child_turn(items: Any):
+        if "function_call_output" in str(items):
+            return ["after"], [_out_message("after")]
+        return ["before"], [_out_message("before"), fn_call(f"in_{mode}", "fetch")]
+
+    def parent_turn(items: Any):
+        if "function_call_output" in str(items):
+            return ["done"], [_out_message("done")]
+        call = (
+            fn_call(waiting, "fetch")
+            if mode == "plain"
+            else fn_call(waiting, "research", {"input": "x"})
+        )
+        return [], [fn_call(finished, "quick"), call]
+
+    def build(
+        ctx: StreamContext,
+    ) -> tuple[Agent, NestedAgentTranscripts | None]:
+        nested = NestedAgentTranscripts(ctx) if mode == "transcript" else None
+        child = Agent(name="Researcher", model=ScriptedModel(child_turn), tools=[fetch])
+        research = child.as_tool(
+            "research",
+            "Research",
+            on_stream=nested.on_stream
+            if nested
+            else agent_tool_stream_handler(ctx, nested_tool_calls=True),
+        )
+        model = ScriptedModel(parent_turn)
+        return Agent(name="Main", model=model, tools=[fetch, quick, research]), nested
+
+    config = RunConfig(tracing_disabled=True)
+    saved: list[str] = []
+
+    async def ask(ctx: StreamContext) -> None:
+        agent, nested = build(ctx)
+        run = Runner.run_streamed(agent, "go", run_config=config)
+        await consume_agent_stream(run, ctx, nested=nested)
+        saved.append(run.to_state().to_string())
+
+    async def answer(ctx: StreamContext) -> None:
+        agent, nested = build(ctx)
+        state = await RunState.from_string(agent, saved[0])
+        state.approve(state.get_interruptions()[0])
+        run = Runner.run_streamed(agent, state, run_config=config)
+        await consume_agent_stream(run, ctx, nested=nested)
+
+    first, second = StreamContext(collect=True), StreamContext(collect=True)
+    await first.run(ask)
+    asked = await collect(first)
+    assert types(asked)[-1] == "finish"
+    assert "tool-output-error" not in types(asked)
+    assert first.record is not None
+    states = {t.tool_call_id: t.state for t in first.record.tool_calls}
+    assert states[finished] == "output-available"
+    assert states[waiting] == "input-available"
+
+    await second.run(answer)
+    answered = await collect(second)
+    assert not {"error", "tool-output-error"} & set(types(answered))
+    assert second.record is not None
+    [card] = [t for t in second.record.tool_calls if t.tool_name != "quick"]
+    assert (card.tool_call_id, card.state) == (waiting, "output-available")
+    if mode == "transcript":
+        assert card.output["result"] == "after"
+        assert child_texts(card.output) == ["after"]
+    else:
+        assert card.output == ("approved" if mode == "plain" else "after")
+    assert second.record.text == "done"
+
+
+@pytest.mark.parametrize("transcripts", [False, True])
+async def test_concurrent_runs_share_a_context(transcripts: bool):
+    ctx = StreamContext(collect=True)
+    nested = NestedAgentTranscripts(ctx, throttle=0) if transcripts else None
+    slow, fast = fn_call("slow", "research"), fn_call("fast", "research")
+    handler = nested or agent_tool_stream_handler(ctx, nested_tool_calls=True)
+    child = nested_via(handler, RESEARCHER, slow)
+    opened, release = asyncio.Event(), asyncio.Event()
+
+    async def wait() -> None:
+        opened.set()
+        await release.wait()
+
+    slow_run = FakeRun(
+        [
+            call_item_done(slow),
+            child(tool_called("inner", "fetch", {})),
+            wait,
+            child(tool_output("inner", "inner result")),
+            tool_output("slow", "slow result"),
+        ]
+    )
+    task = asyncio.create_task(consume_agent_stream(slow_run, ctx, nested=nested))  # type: ignore[arg-type]
+    await opened.wait()
+    fast_run = FakeRun([call_item_done(fast), tool_output("fast", "fast result")])
+    await consume_agent_stream(fast_run, ctx, nested=nested)  # type: ignore[arg-type]
+    assert ctx.has_open_tool_call("slow")
+    # A run that stops early fails only its own cards.
+    await consume_agent_stream(
+        FakeRun([call_item_done(fn_call("broken", "research"))]),  # type: ignore[arg-type]
+        ctx,
+        nested=nested,
+    )
+    release.set()
+    await asyncio.wait_for(task, 1)
+    await ctx.finish()
+    assert ctx.record is not None
+    cards = {t.tool_call_id: t for t in ctx.record.tool_calls}
+    assert cards["fast"].output == "fast result"
+    assert cards["broken"].state == "output-error"
+    if transcripts:
+        final = cards["slow"].output
+        assert final["result"] == "slow result"
+        assert final["message"]["parts"][-1]["output"] == "inner result"
+    else:
+        assert cards["slow"].output == "slow result"
+        [inner] = [t for t in ctx.record.tool_calls if t.tool_name == "fetch"]
+        assert inner.output == "inner result"
+
+
+async def test_adapter_state_stays_out_of_the_user_store():
+    ctx = StreamContext()
+    await ctx.store.set("user", "ada")
+    await consume_agent_stream(FakeRun([text("hi")]), ctx)  # type: ignore[arg-type]
+    assert ctx.store.snapshot() == {"user": "ada"}
+
+
 @pytest.mark.parametrize("search_id", ["search", None])
 async def test_nested_tool_search_and_failed_editor(search_id: str | None):
     class Editor:
