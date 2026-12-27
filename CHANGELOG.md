@@ -1,6 +1,20 @@
 # CHANGELOG
 
 
+## v1.0.1 (2026-12-27)
+
+### Bug Fixes
+
+- **contrib**: Write reasoning before text in consume_openai_stream
+  ([#81](https://github.com/shloimy-wiesel/ai-sdk-stream-python/pull/81),
+  [`6383ee0`](https://github.com/shloimy-wiesel/ai-sdk-stream-python/commit/6383ee0d85aba857ba8adf98b1b5f9232c601cb5))
+
+A chunk carrying both wrote the text first. This part of #70 was released on beta but missed in
+  1.0.0.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+
 ## v1.0.0 (2026-12-27)
 
 ### Features
