@@ -1192,6 +1192,41 @@ async def test_unattributed_flat_activity_is_dropped(parent, caplog):
     assert caplog.text.count("no unique originating tool call id") == 1
 
 
+async def test_copied_announcements_keep_the_observed_parent_across_approval():
+    ctx = StreamContext(collect=True)
+    nested = NestedAgentTranscripts(ctx, throttle=0)
+    a, b = fn_call("a", "research"), fn_call("b", "research")
+    flat = nested_via(
+        agent_tool_stream_handler(ctx, nested_tool_calls=True), RESEARCHER, a
+    )
+    child = nested_via(nested, RESEARCHER, b)
+    first = FakeRun(
+        [
+            call_item_done(a),
+            call_item_done(b),
+            flat(message("first", RESEARCHER)),
+            child(text("before")),
+            tool_called("a", "research", {}),
+            tool_called("b", "research", {}),
+            tool_output("a", "done"),
+        ]
+    )
+    first.interruptions = [object()]
+    await consume_agent_stream(first, ctx, nested=nested)  # type: ignore[arg-type]
+    restored = b.model_copy()
+    await nested_via(nested, RESEARCHER, restored)(text(" after"))()
+    resumed = resumes_with(
+        FakeRun([flat(tool_called("late", "fetch", {})), tool_output("b", "ok")]),
+        restored,
+    )
+    await consume_agent_stream(resumed, ctx, nested=nested)  # type: ignore[arg-type]
+    await ctx.finish()
+    assert "late" not in json.dumps(await collect(ctx))
+    assert ctx.record is not None
+    _, card = ctx.record.tool_calls
+    assert child_texts(card.output) == ["before after"]
+
+
 async def test_completing_parent_does_not_retire_identical_deeper_invocation():
     ctx = StreamContext(collect=True)
     handler = agent_tool_stream_handler(ctx, nested_tool_calls=True)
