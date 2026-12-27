@@ -1197,7 +1197,8 @@ async def test_unattributed_flat_activity_is_dropped(parent, caplog):
     assert caplog.text.count("no unique originating tool call id") == 1
 
 
-async def test_copied_announcements_keep_the_observed_parent_across_approval():
+@pytest.mark.parametrize("raw", [True, False])
+async def test_copied_announcements_keep_the_observed_parent_across_approval(raw: bool):
     ctx = StreamContext(collect=True)
     nested = NestedAgentTranscripts(ctx, throttle=0)
     a, b = fn_call("a", "research"), fn_call("b", "research")
@@ -1207,8 +1208,7 @@ async def test_copied_announcements_keep_the_observed_parent_across_approval():
     child = nested_via(nested, RESEARCHER, b)
     first = FakeRun(
         [
-            call_item_done(a),
-            call_item_done(b),
+            *([call_item_done(a), call_item_done(b)] if raw else []),
             flat(message("first", RESEARCHER)),
             child(text("before")),
             tool_called("a", "research", {}),
@@ -2218,6 +2218,51 @@ async def test_approval_resume_uses_the_original_card(serialized: bool, early: b
         assert sum(not event.get("preliminary") for event in outputs) == 1
 
 
+async def test_fresh_resume_after_parallel_children_finished():
+    next_turn = asyncio.Event()
+    config = RunConfig(tracing_disabled=True)
+    saved = []
+
+    def parent_turn(items: Any):
+        deltas, output = _parent_turn(items)
+        if deltas:
+            next_turn.set()
+        return deltas, output
+
+    async def work(ctx: StreamContext) -> None:
+        nested = NestedAgentTranscripts(ctx)
+        child = Agent(name="Researcher", model=ScriptedModel(_child_turn))
+        tool = child.as_tool(
+            "research", "Research", needs_approval=True, on_stream=nested.on_stream
+        )
+        parent = Agent(name="Main", model=ScriptedModel(parent_turn), tools=[tool])
+        if not saved:
+            run = Runner.run_streamed(parent, "go", run_config=config)
+            await consume_agent_stream(run, ctx, nested=nested)
+            saved.append(run.to_state().to_string())
+            return
+        state = await RunState.from_string(parent, saved[0])
+        for interruption in state.get_interruptions():
+            state.approve(interruption)
+        resumed = Runner.run_streamed(parent, state, run_config=config)
+        await asyncio.wait_for(next_turn.wait(), 10)
+        assert sum(i.type == "tool_call_output_item" for i in resumed.new_items) == 2
+        await consume_agent_stream(resumed, ctx, nested=nested)
+
+    first = StreamContext()
+    await first.run(work)
+    assert "error" not in types(await collect(first))
+    second = StreamContext(message_id=first.message_id)
+    await second.run(work)
+    events = await collect(second)
+    assert "error" not in types(events)
+    for cid, tag in (("call_a", "A"), ("call_b", "B")):
+        outputs = tool_outputs(events, cid)
+        assert outputs[0]["preliminary"]
+        final = outputs[-1]["output"]
+        assert child_texts(final) == [final["result"]] == [f"{tag}-one {tag}-two"]
+
+
 async def test_rejected_agent_approvals_fail_without_running_children():
     ctx = StreamContext(collect=True)
     nested = NestedAgentTranscripts(ctx)
@@ -2831,9 +2876,12 @@ async def test_completed_sibling_cannot_write_during_another_resume(transcripts:
 
 
 @pytest.mark.parametrize("mode", ["plain", "flat", "transcript"])
-async def test_approval_answered_by_a_new_request(mode: str):
+@pytest.mark.parametrize("reject", [True, False])
+async def test_approval_answered_by_a_new_request(mode: str, reject: bool):
     """The paused card stays pending, and the resumed stream reopens it."""
-    waiting, finished = f"wait_{mode}", f"done_{mode}"
+    # SDK 0.19.1 caches pending calls by signature across requests.
+    case = f"{mode}_{reject}"
+    waiting, finished = f"wait_{case}", f"done_{case}"
 
     @function_tool(needs_approval=True)
     def fetch() -> str:
@@ -2846,7 +2894,7 @@ async def test_approval_answered_by_a_new_request(mode: str):
     def child_turn(items: Any):
         if "function_call_output" in str(items):
             return ["after"], [_out_message("after")]
-        return ["before"], [_out_message("before"), fn_call(f"in_{mode}", "fetch")]
+        return ["before"], [_out_message("before"), fn_call(f"in_{case}", "fetch")]
 
     def parent_turn(items: Any):
         if "function_call_output" in str(items):
@@ -2885,7 +2933,8 @@ async def test_approval_answered_by_a_new_request(mode: str):
     async def answer(ctx: StreamContext) -> None:
         agent, nested = build(ctx)
         state = await RunState.from_string(agent, saved[0])
-        state.approve(state.get_interruptions()[0])
+        decision = state.reject if reject else state.approve
+        decision(state.get_interruptions()[0])
         run = Runner.run_streamed(agent, state, run_config=config)
         await consume_agent_stream(run, ctx, nested=nested)
 
@@ -2901,13 +2950,33 @@ async def test_approval_answered_by_a_new_request(mode: str):
 
     await second.run(answer)
     answered = await collect(second)
-    assert not {"error", "tool-output-error"} & set(types(answered))
+    assert "error" not in types(answered)
+    assert types(answered).count("tool-output-error") == int(
+        reject and mode != "transcript"
+    )
     assert second.record is not None
-    [card] = [t for t in second.record.tool_calls if t.tool_name != "quick"]
-    assert (card.tool_call_id, card.state) == (waiting, "output-available")
+    [card] = [t for t in second.record.tool_calls if t.tool_call_id == waiting]
+    expected = "output-error" if reject else "output-available"
+    assert card.state == (expected if mode == "plain" else "output-available")
+    if mode == "flat":
+        [inner] = [t for t in second.record.tool_calls if t.tool_name == "fetch"]
+        assert states[inner.tool_call_id] == "input-available"
+        assert inner.state == expected
+        assert inner.output == (None if reject else "approved")
     if mode == "transcript":
         assert card.output["result"] == "after"
         assert child_texts(card.output) == ["after"]
+        [part] = [
+            p for p in card.output["message"]["parts"] if p["type"] == "dynamic-tool"
+        ]
+        assert part["toolName"] == "fetch"
+        assert part["state"] == expected
+        if reject:
+            assert part["errorText"] == "Tool execution was not approved."
+        else:
+            assert part["output"] == "approved"
+    elif mode == "plain" and reject:
+        assert card.error == "Tool execution was not approved."
     else:
         assert card.output == ("approved" if mode == "plain" else "after")
     assert second.record.text == "done"
@@ -2937,9 +3006,19 @@ async def test_concurrent_runs_share_a_context(transcripts: bool):
     )
     task = asyncio.create_task(consume_agent_stream(slow_run, ctx, nested=nested))  # type: ignore[arg-type]
     await opened.wait()
-    fast_run = FakeRun([call_item_done(fast), tool_output("fast", "fast result")])
+    interrupted = nested_via(handler, RESEARCHER, fast)
+    fast_run = FakeRun(
+        [
+            call_item_done(fast),
+            interrupted(tool_called("inner", "unfinished", {})),
+            tool_output("fast", "fast result"),
+        ]
+    )
     await consume_agent_stream(fast_run, ctx, nested=nested)  # type: ignore[arg-type]
     assert ctx.has_open_tool_call("slow")
+    if not transcripts:
+        assert ctx.record is not None
+        assert ctx.record.tool_calls[-1].state == "output-error"
     # A run that stops early fails only its own cards.
     await consume_agent_stream(
         FakeRun([call_item_done(fn_call("broken", "research"))]),  # type: ignore[arg-type]
@@ -2951,7 +3030,8 @@ async def test_concurrent_runs_share_a_context(transcripts: bool):
     await ctx.finish()
     assert ctx.record is not None
     cards = {t.tool_call_id: t for t in ctx.record.tool_calls}
-    assert cards["fast"].output == "fast result"
+    fast_output = cards["fast"].output
+    assert (fast_output["result"] if transcripts else fast_output) == "fast result"
     assert cards["broken"].state == "output-error"
     if transcripts:
         final = cards["slow"].output
@@ -2961,6 +3041,36 @@ async def test_concurrent_runs_share_a_context(transcripts: bool):
         assert cards["slow"].output == "slow result"
         [inner] = [t for t in ctx.record.tool_calls if t.tool_name == "fetch"]
         assert inner.output == "inner result"
+
+
+async def test_concurrent_usage_counts_each_run_once_on_resume():
+    ctx = StreamContext(collect=True)
+
+    def result(tokens: int) -> FakeRun:
+        return FakeRun(
+            [text("answer")],
+            usage=Usage(
+                input_tokens=tokens,
+                output_tokens=tokens,
+                output_tokens_details=OutputTokensDetails(reasoning_tokens=tokens // 5),
+            ),
+        )
+
+    async def work(ctx: StreamContext) -> None:
+        pause = result(5)
+        pause.interruptions = [object()]
+        await consume_agent_stream(pause, ctx)  # type: ignore[arg-type]
+        await asyncio.gather(
+            consume_agent_stream(result(10), ctx),  # type: ignore[arg-type]
+            consume_agent_stream(result(20), ctx),  # type: ignore[arg-type]
+        )
+
+    await ctx.run(work)
+    assert "error" not in types(await collect(ctx))
+    assert ctx.record is not None
+    assert ctx.record.prompt_tokens == 30
+    assert ctx.record.reasoning_tokens == 6
+    assert ctx.record.answer_tokens == 24
 
 
 async def test_adapter_state_stays_out_of_the_user_store():

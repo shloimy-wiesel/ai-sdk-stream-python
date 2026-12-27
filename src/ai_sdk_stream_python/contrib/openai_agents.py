@@ -485,6 +485,14 @@ class _Origin:
     def call_id(self) -> str:
         return _get(self.raw, "call_id")
 
+    def approval(self, local_id: str) -> Any:
+        return self.owner.approvals.get(local_id) if self.owner else None
+
+    def flat_id(self, local_id: str) -> str:
+        # A fresh request knows the two provider IDs, but not a previous
+        # request's UUIDs. Include the length to keep the pair unambiguous.
+        return f"flat:{len(self.call_id)}:{self.call_id}:{local_id}"
+
     def retire(self) -> None:
         self.owner = None
         self.retired = True
@@ -508,6 +516,8 @@ class _Run:
     deferred: list[tuple[_Callback, AgentToolStreamEvent]] = field(default_factory=list)
     callback_error: Exception | None = None
     unregister_pause: Callable[[], None] | None = None
+    approvals: dict[str, Any] = field(default_factory=dict)
+    usage_key: object = field(default_factory=object)
 
     def track(self, provider_id: str, wire_id: str) -> None:
         self.calls.add(provider_id)
@@ -533,6 +543,7 @@ class _AgentTools:
     origins: dict[int, _Origin] = field(default_factory=dict)
     parents: dict[str, _Origin] = field(default_factory=dict)
     unrouted: set[str] = field(default_factory=set)
+    usage: dict[object, Any] = field(default_factory=dict)
 
     @property
     def idle(self) -> bool:
@@ -544,10 +555,16 @@ class _AgentTools:
         # A fresh run has no restored items and leaves paused runs alone.
         items = _get(result, "new_items")
         restored = {_call_id(_get(item, "raw_item")) for item in items or ()}
+        interruptions = _get(_get(result, "_state"), "get_interruptions")
+        if items and interruptions is not None:
+            for approval in interruptions():
+                if local_id := _call_id(approval.raw_item):
+                    run.approvals[local_id] = approval
         for paused in list(self.paused):
             if items is None or not paused.calls or paused.calls & restored:
                 self.paused.remove(paused)
                 paused.end_pause()
+                run.usage_key = paused.usage_key
                 run.calls |= paused.calls
                 run.pending |= paused.pending
                 run.deferred.extend(paused.deferred)
@@ -614,12 +631,26 @@ class _AgentTools:
                 parent.provisional = False
             return parent
         invocation = self.origins.get(id(call))
+        if invocation is None and (announcement or restored):
+            # Without a raw response the SDK may announce a copy after the
+            # child has already streamed. Never guess between identical calls.
+            matches = {
+                entry
+                for entry in self.origins.values()
+                if entry.observed
+                and not entry.retired
+                and entry.owner in (None, run)
+                and _same_call(entry.raw, call)
+            }
+            if len(matches) == 1:
+                invocation = matches.pop()
+                self.alias(invocation, call)
         if invocation is None or invocation.retired:
             # A model may emit the same object again as a new invocation.
             invocation = self.origins[id(call)] = _Origin(call)
         invocation.owner = run
         invocation.provisional = provisional
-        invocation.resumable = restored or (announcement and not invocation.observed)
+        invocation.resumable = (restored or announcement) and not invocation.observed
         self.parents[invocation.call_id] = invocation
         return invocation
 
@@ -699,6 +730,8 @@ class _AgentTools:
         run.pending.discard(wire_id)
         run.calls.discard(provider_id)
         if parent := self.parents.pop(provider_id, None):
+            for children in parent.calls.values():
+                run.pending.update(children)
             parent.retire()
 
     async def finish_handoff(
@@ -720,12 +753,16 @@ class _AgentTools:
     ) -> None:
         local_id = update.call_id
         try:
-            if update.tool_name:
-                wire_id = await _begin_tool(ctx, update.item, _make_id())
+            call = update.item if update.tool_name else invocation.approval(local_id)
+            if call and (update.tool_name or local_id not in invocation.calls):
+                requested = invocation.flat_id(local_id)
+                if ctx.has_open_tool_call(ctx.current_tool_call_id(requested)):
+                    requested = _make_id()
+                wire_id = await _begin_tool(ctx, call, requested)
                 if ctx.has_open_tool_call(wire_id):
                     invocation.calls.setdefault(local_id, []).append(wire_id)
                     self.pending.add(wire_id)
-            elif cards := invocation.calls.get(local_id):
+            if update.is_output and (cards := invocation.calls.get(local_id)):
                 wire_id = cards.pop(0)
                 await _resolve_tool(ctx, wire_id, _output_result(update.item, detect))
                 self.pending.discard(wire_id)
@@ -840,20 +877,24 @@ def _raw_update(data: Any) -> _RawUpdate:
     )
 
 
-async def _write_usage(ctx: StreamContext[Any], result: Any) -> None:
-    usage = getattr(getattr(result, "context_wrapper", None), "usage", None)
+async def _write_usage(ctx: StreamContext[Any], tools: _AgentTools, run: _Run) -> None:
+    usage = _get(_get(run.result, "context_wrapper"), "usage")
     if usage is None:
         return
-    output_tokens = getattr(usage, "output_tokens", None)
-    details = getattr(usage, "output_tokens_details", None)
-    reasoning_tokens = getattr(details, "reasoning_tokens", None)
-    answer_tokens = output_tokens
-    if output_tokens is not None and reasoning_tokens:
-        answer_tokens = output_tokens - reasoning_tokens
+    # SDK usage is cumulative on resume. Replace that run's contribution;
+    # independent consumers of this context each contribute once.
+    tools.usage[run.usage_key] = usage
+    totals = list(tools.usage.values())
+    prompt = [_get(u, "input_tokens") for u in totals]
+    output = [_get(u, "output_tokens") for u in totals]
+    reasoning = [
+        _get(_get(u, "output_tokens_details"), "reasoning_tokens") for u in totals
+    ]
+    reasoning_tokens = sum(n or 0 for n in reasoning)
     await ctx.set_usage(
-        prompt_tokens=getattr(usage, "input_tokens", None),
-        reasoning_tokens=reasoning_tokens,
-        answer_tokens=answer_tokens,
+        prompt_tokens=sum(prompt) if None not in prompt else None,
+        reasoning_tokens=reasoning_tokens if None not in reasoning else None,
+        answer_tokens=sum(output) - reasoning_tokens if None not in output else None,
     )
 
 
@@ -1087,6 +1128,12 @@ async def consume_agent_stream(
                                 f"Tool output without input for {call_id!r}"
                             )
                         call_id = await _begin_tool(ctx, call)
+                        if _get(call.raw_item, "type") == "function_call":
+                            origin = tools.remember_parent(
+                                run, call.raw_item, restored=True
+                            )
+                            if nested is not None:
+                                nested._parent_started(origin)
                     run.track(provider_id, call_id)
                     if nested is None or not nested._finalize(item, detect):
                         await _resolve_tool(ctx, call_id, _output_result(item, detect))
@@ -1153,7 +1200,7 @@ async def consume_agent_stream(
                 close_tools()
 
     if not ctx.is_finished and not ctx.is_disconnected:
-        await _write_usage(ctx, result)
+        await _write_usage(ctx, tools, run)
 
 
 def agent_tool_stream_handler(
@@ -1357,7 +1404,11 @@ class _ChildRun:
             _resolve_part(part, result)
 
     def resolve_tool(self, item: Any) -> None:
-        part = self.tools.get(_call_id(item.raw_item) or "")
+        local_id = _call_id(item.raw_item) or ""
+        part = self.tools.get(local_id)
+        if part is None and (approval := self.origin.approval(local_id)):
+            self.add_tool(approval.raw_item, _tool_name(approval))
+            part = self.tools.get(local_id)
         if part is None or part.state != "input-available":
             return
         _resolve_part(part, _output_result(item, self.detect))
