@@ -82,6 +82,7 @@ from .events import (
     ErrorEvent,
     FileEvent,
     FinishEvent,
+    FinishReason,
     FinishStepEvent,
     ReasoningDeltaEvent,
     ReasoningEndEvent,
@@ -113,6 +114,18 @@ _PartT = TypeVar("_PartT", ToolCallRecord, SourceRecord, FileRecord, DataPartRec
 #: Type alias for the ``on_finish`` callback.
 #: May be a plain synchronous callable or an async callable.
 OnFinishCallback = Callable[["StreamRecord"], Any]
+
+
+def _wire_finish_reason(reason: str) -> FinishReason:
+    match reason:
+        case "tool_calls" | "function_call" | "tool-calls":
+            return "tool-calls"
+        case "content_filter" | "content-filter":
+            return "content-filter"
+        case "stop" | "length" | "error":
+            return reason
+        case _:
+            return "other"
 
 
 @dataclass
@@ -925,6 +938,9 @@ class StreamContext(Generic[_InfoT]):
         """
         Close all open parts/steps, emit ``finish``, and terminate the stream.
 
+        The stream record keeps the original ``finish_reason``. The wire event
+        maps OpenAI reasons to AI SDK v6 values and unknown reasons to ``other``.
+
         If an ``on_finish`` callback is provided (either here or at construction
         time), it is invoked with the fully populated :class:`~collect.StreamRecord`
         after the finish event is queued.  Both sync and async callables are
@@ -952,7 +968,10 @@ class StreamContext(Generic[_InfoT]):
             self._record.finish_reason = finish_reason
             self._record.finished_at = datetime.now(timezone.utc)
         self._queue.put_nowait(
-            FinishEvent(finishReason=finish_reason, messageMetadata=message_metadata)
+            FinishEvent(
+                finishReason=_wire_finish_reason(finish_reason),
+                messageMetadata=message_metadata,
+            )
         )
         # Invoke the callback before the sentinel so the record is fully
         # populated.  Exceptions are caught and logged to avoid blocking

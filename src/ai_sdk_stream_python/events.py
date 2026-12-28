@@ -41,9 +41,14 @@ class FinishStepEvent(BaseEvent):
     type: Literal["finish-step"] = "finish-step"
 
 
+FinishReason = Literal[
+    "stop", "length", "content-filter", "tool-calls", "error", "other"
+]
+
+
 class FinishEvent(BaseEvent):
     type: Literal["finish"] = "finish"
-    finishReason: str = "stop"
+    finishReason: FinishReason = "stop"
     messageMetadata: dict[str, Any] | None = None
 
 

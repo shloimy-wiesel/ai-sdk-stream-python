@@ -228,6 +228,31 @@ async def test_tool_output_error_uses_error_text():
     validate_chunk(err)
 
 
+@pytest.mark.parametrize(
+    ("reason", "expected"),
+    [
+        ("tool_calls", "tool-calls"),
+        ("function_call", "tool-calls"),
+        ("content_filter", "content-filter"),
+        ("provider_specific", "other"),
+        ("stop", "stop"),
+        ("length", "length"),
+        ("tool-calls", "tool-calls"),
+        ("content-filter", "content-filter"),
+        ("error", "error"),
+        ("other", "other"),
+    ],
+)
+async def test_finish_reason_matches_v6_schema(reason: str, expected: str):
+    ctx = StreamContext(collect=True)
+    await ctx.finish(finish_reason=reason)
+    events = await collect(ctx)
+    finish = next(e for e in events if e["type"] == "finish")
+    validate_chunk(finish)
+    assert finish["finishReason"] == expected
+    assert ctx.record is not None and ctx.record.finish_reason == reason
+
+
 async def test_every_emitted_chunk_matches_v6_schema():
     async def work(ctx: StreamContext):
         await ctx.write_reasoning("thinking")
